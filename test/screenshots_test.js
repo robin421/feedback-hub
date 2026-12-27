@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 import { renderHTML } from "../src/index.js";
+import {makeMockQuota} from "./quota_helpers.js";
 const base = "https://feedback.example.com";
 const stored = new Map();
 const token = "local-test-token";
@@ -11,6 +12,8 @@ const env = {
   GITHUB_TOKEN: token,
   GITHUB_DEFAULT_REPO: "test-owner/test-repo",
   SCREENSHOT_VIEW_PASSWORD: password,
+  SCREENSHOT_QUOTA_SECRET: "synthetic-quota-secret-for-testing-only",
+  SCREENSHOT_QUOTA: makeMockQuota(),
   SCREENSHOT_RATE_LIMIT: { limit: async () => ({ success: rateAllowed }) },
   FEEDBACK_SCREENSHOTS: {
     put: async (key, value) => stored.set(key, value),
@@ -80,6 +83,19 @@ try {
   r=await worker.fetch(new Request(base+"/api/tickets"),env);
   const text=await r.text();
   assert(!text.includes(jpeg) && !text.includes(password));
+  r=await submit({screenshots:[jpeg,jpeg,jpeg]});
+  assert.equal(r.status,200);
+  assert.equal((await r.json()).data.screenshot_remaining,0);
+  const before=stored.size;
+  r=await submit({screenshots:[jpeg]});
+  assert.equal(r.status,429);
+  assert.equal((await r.json()).code,"SCREENSHOT_DAILY_LIMIT");
+  assert.equal(stored.size,before);
+  r=await submit({});
+  assert.equal(r.status,200,"text still works after daily quota");
+  r=await submit({screenshots:[jpeg]},{...env,SCREENSHOT_QUOTA:{idFromName:()=>1,get:()=>({fetch:async()=>{throw Error("synthetic unavailable")}})}});
+  assert.equal(r.status,503);
+  assert.equal(stored.size,before,"quota failure must not write R2");
   const large=await worker.fetch(new Request(base+"/api/submit",{method:"POST", body:"x".repeat(6*1024*1024)}),env);
   assert.equal(large.status,413);
   assert.equal(geminiCalls.length,0);

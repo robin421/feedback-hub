@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
   const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
   const errors = [];
   page.on("pageerror", e=>errors.push(e.message));
-  let submissions = [], failNext = false;
+  let submissions = [], failNext = false, quotaNext = false;
   await page.route("**/*", async route=>{
     const url=new URL(route.request().url());
     if(url.hostname !== "feedback.test") {
@@ -15,6 +15,7 @@ const assert = require("node:assert/strict");
     }
     if(url.pathname === "/api/submit") {
       submissions.push(route.request().postDataJSON());
+      if(quotaNext) { quotaNext=false; return route.fulfill({status:429,json:{success:false,code:"SCREENSHOT_DAILY_LIMIT",remaining:0,error:"Daily image limit"}}); }
       if(failNext) { failNext=false; return route.fulfill({status:503,json:{success:false,error:"Retry"}}); }
       return route.fulfill({json:{success:true,data:{ticket_id:"test-1",attachment_count:submissions.at(-1).screenshots?.length||0}}});
     }
@@ -63,7 +64,21 @@ const assert = require("node:assert/strict");
     assert(jpeg.length <= 1024*1024);
   }
   assert.equal(await page.locator("#screenshot-preview img").count(),0);
+  await page.evaluate(()=>localStorage.clear());
+  await page.goto("https://feedback.test/?embed=1&attachments=1");
+  await input.setInputFiles([file]);
+  await page.waitForFunction(()=>document.querySelectorAll("#screenshot-preview img").length===1);
+  await page.locator("#category-group button").first().click();
+  await page.locator("#content").fill("Synthetic quota test text.");
+  quotaNext=true;
+  await page.locator("#btn-submit").click();
+  await page.waitForFunction(()=>document.querySelector("#screenshot-input").disabled);
+  assert.equal(await page.locator("#screenshot-preview img").count(),1);
+  await page.locator("#screenshot-preview button").first().click();
+  await page.locator("#btn-submit").click();
+  await page.waitForFunction(()=>!document.querySelector("#success-card").classList.contains("hidden"));
+  assert.equal(submissions.at(-1).screenshots?.length || 0,0);
   assert.deepEqual(errors,[]);
   await browser.close();
-  console.log("Browser screenshot select/compress/preview/remove/oversize-count/failure retry/success + 4 viewports passed.");
+  console.log("Browser screenshot select/compress/preview/remove/oversize-count/failure retry/success/daily-limit text fallback + 4 viewports passed.");
 })().catch(err=>{console.error(err);process.exit(1)});

@@ -1,3 +1,4 @@
+import { dailyNetworkKey, reserveScreenshotQuota } from "./screenshot-quota.js";
 // Optional screenshot pipeline. Never send screenshot bytes or viewer credentials
 // to Gemini, GitHub, Sheets, telemetry, or the public feedback list.
 export const MAX_SCREENSHOTS = 3;
@@ -5,13 +6,14 @@ export const MAX_SCREENSHOT_BYTES = 1024 * 1024;
 const MAX_REQUEST_BYTES = 5 * 1024 * 1024;
 
 export function attachmentsEnabled(env) {
-  return !!(env?.ENABLE_SCREENSHOTS === "true" && env?.FEEDBACK_SCREENSHOTS && env?.SCREENSHOT_RATE_LIMIT &&
+  return !!(env?.ENABLE_SCREENSHOTS === "true" && env?.FEEDBACK_SCREENSHOTS && env?.SCREENSHOT_RATE_LIMIT && env?.SCREENSHOT_QUOTA &&
+    typeof env.SCREENSHOT_QUOTA_SECRET === "string" && env.SCREENSHOT_QUOTA_SECRET.length >= 32 &&
     typeof env.SCREENSHOT_VIEW_PASSWORD === "string" && env.SCREENSHOT_VIEW_PASSWORD.length >= 32 &&
     env?.GITHUB_TOKEN && !env.GITHUB_TOKEN.includes("your_token_here"));
 }
 
 export class AttachmentError extends Error {
-  constructor(message, status = 400) { super(message); this.status = status; }
+  constructor(message, status = 400, code, remaining) { super(message); this.status = status; this.code = code; this.remaining = remaining; }
 }
 
 export async function readFeedbackJSON(request) {
@@ -60,17 +62,23 @@ function decodeJpeg(value) {
 }
 
 export async function validateScreenshots(payload, request, env) {
-  if (payload === undefined || (Array.isArray(payload) && payload.length === 0)) return [];
+  if (payload === undefined || (Array.isArray(payload) && payload.length === 0)) return {images:[],remaining:null};
   if (!Array.isArray(payload) || payload.length > MAX_SCREENSHOTS)
     throw new AttachmentError("Attach at most 3 screenshots.");
   if (!attachmentsEnabled(env)) throw new AttachmentError("Screenshot uploads are unavailable; you can still send text feedback.", 503);
-  // These counters are per Cloudflare location, not a billing hard cap.
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const perClient = await env.SCREENSHOT_RATE_LIMIT.limit({ key: "upload:" + ip });
+  // The short-window limiter is per location; the Durable Object is global.
+  const day = new Date().toISOString().slice(0,10);
+  const key = await dailyNetworkKey(request,env.SCREENSHOT_QUOTA_SECRET,day);
+  const perClient = await env.SCREENSHOT_RATE_LIMIT.limit({ key: "upload:" + key });
   const overall = await env.SCREENSHOT_RATE_LIMIT.limit({ key: "upload-total" });
   if (!perClient.success || !overall.success)
     throw new AttachmentError("Image upload limit reached. Retry later or remove screenshots.", 429);
-  return payload.map(decodeJpeg);
+  const images = payload.map(decodeJpeg);
+  let quota;
+  try { quota = await reserveScreenshotQuota(env,key,images.length,day); }
+  catch { throw new AttachmentError("Image quota unavailable. You can still submit text feedback.",503); }
+  if (!quota.allowed) throw new AttachmentError("Daily image limit reached. Remove images to submit text feedback, or try tomorrow (UTC).",429,"SCREENSHOT_DAILY_LIMIT",quota.remaining);
+  return {images,remaining:quota.remaining};
 }
 
 export async function saveScreenshots(images, env) {
@@ -114,8 +122,8 @@ export async function serveScreenshot(request, env, key) {
     "Content-Security-Policy": "default-src 'none'; sandbox", "Referrer-Policy": "no-referrer" };
   if (!attachmentsEnabled(env) || !/^screenshots\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/.test(key))
     return new Response("Not found", { status: 404, headers });
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const allowed = await env.SCREENSHOT_RATE_LIMIT.limit({ key: "read:" + ip });
+  const keyHash = await dailyNetworkKey(request,env.SCREENSHOT_QUOTA_SECRET);
+  const allowed = await env.SCREENSHOT_RATE_LIMIT.limit({ key: "read:" + keyHash });
   if (!allowed.success) return new Response("Too many requests", { status: 429, headers });
   if (!await matchesPassword(request.headers.get("Authorization"), env))
     return new Response("Sign in to view the private attachment", { status: 401, headers: {

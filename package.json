@@ -11,7 +11,7 @@
     "setup": "node scripts/setup.js",
     "doctor": "node scripts/doctor.js",
     "build:css": "node scripts/build-feedback-css.cjs",
-    "test:screenshots": "node test/screenshots_test.js && node test/sheet_config_test.js"
+    "test:screenshots": "node test/screenshots_test.js && node test/screenshot_quota_test.js && node test/sheet_config_test.js"
   },
   "keywords": [
     "feedback",

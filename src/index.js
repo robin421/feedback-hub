@@ -1,3 +1,4 @@
+export { ScreenshotQuota } from "./screenshot-quota.js";
 import feedbackStyles from "./feedback-styles.js";
 import { attachmentsEnabled, readFeedbackJSON, AttachmentError, validateScreenshots, saveScreenshots, discardScreenshots, serveScreenshot } from "./attachments.js";
 
@@ -236,7 +237,7 @@ async function handleFeedbackSubmit(request, env) {
       );
     }
 
-    const validatedScreenshots = await validateScreenshots(screenshots, request, env);
+    const {images:validatedScreenshots,remaining:screenshotRemaining} = await validateScreenshots(screenshots, request, env);
 
     // 3. Gemini 智能分拣、翻译、严重级判定（不过滤任何用户反馈）
     const aiAnalysis = await analyzeWithGemini(trimmedContent, category, pkg, env);
@@ -306,6 +307,7 @@ async function handleFeedbackSubmit(request, env) {
           category: ticketRecord.category,
           pkg: ticketRecord.pkg,
           attachment_count: attachmentKeys.length,
+          screenshot_remaining: screenshotRemaining,
           issue_number: issueResult?.number || null,
           issue_url: issueResult?.html_url || null
         }
@@ -316,7 +318,7 @@ async function handleFeedbackSubmit(request, env) {
       }
     );
   } catch (err) {
-    if (err instanceof AttachmentError) return new Response(JSON.stringify({success:false,error:err.message}), {status:err.status,headers:{"Content-Type":"application/json",...corsHeaders()}});
+    if (err instanceof AttachmentError) return new Response(JSON.stringify({success:false,error:err.message,code:err.code,remaining:err.remaining}), {status:err.status,headers:{"Content-Type":"application/json",...corsHeaders()}});
     console.error("[Submit Handler Error]", err);
     return new Response(
       JSON.stringify({
@@ -1766,6 +1768,17 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       de: ["Screenshots (optional)", "Bis zu 3 Bilder; vor dem Upload komprimiert. Private Daten verdecken. Privat bis zu 30 Tage gespeichert.", "Entfernen", "JPG, PNG oder WebP (max. 12 MB vor Komprimierung) auswählen.", "Maximal 3 Screenshots.", "Bilder werden vorbereitet…"],
       fr: ["Captures d’écran (facultatif)", "3 images max., compressées avant l’envoi. Masquez les données privées. Stockage privé pendant 30 jours maximum.", "Supprimer", "Choisissez JPG, PNG ou WebP (12 Mo max. avant compression).", "3 captures maximum.", "Préparation des images…"]
     };
+    const quotaNotice = {
+      en:"Daily image limit: 6 per network (resets at 00:00 UTC). Text feedback is always available.",
+      zh:"同一网络每天最多6张（UTC 0点重置），超限仍可提交文字。",
+      "zh-tw":"同一網路每天最多6張（UTC 0點重置），超限仍可提交文字。",
+      ja:"同一ネットワークで1日6枚まで（UTC 0時リセット）。テキスト送信は可能です。",
+      ko:"같은 네트워크에서 하루 6장 (UTC 0시 초기화). 텍스트 피드백은 계속 가능합니다.",
+      es:"6 imágenes al día por red (reinicio a las 00:00 UTC). Puedes enviar texto.",
+      de:"6 Bilder pro Tag und Netzwerk (Reset 00:00 UTC). Textfeedback bleibt möglich.",
+      fr:"6 images par jour et réseau (réinitialisation à 00 h UTC). Le texte reste disponible."
+    };
+    let screenshotLimit = 3;
     let screenshots = [];
     let processingScreenshots = false;
     let sendingFeedback = false;
@@ -1773,7 +1786,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     function renderScreenshotTexts() {
       const t = screenshotStrings();
       document.getElementById("screenshot-label").textContent = t[0];
-      document.getElementById("screenshot-hint").textContent = t[1];
+      document.getElementById("screenshot-hint").textContent = t[1] + " " + (quotaNotice[clientLang] || quotaNotice.en);
       renderScreenshotPreviews();
     }
     function renderScreenshotPreviews() {
@@ -1828,7 +1841,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         const files = Array.from(input.files || []);
         input.value = "";
         const error = document.getElementById("screenshot-error");
-        if (files.length + screenshots.length > 3) { error.textContent = screenshotStrings()[4]; return; }
+        if (files.length + screenshots.length > screenshotLimit) { error.textContent = screenshotLimit === 3 ? screenshotStrings()[4] : (quotaNotice[clientLang] || quotaNotice.en) + " (" + screenshotLimit + ")"; return; }
         processingScreenshots = true; input.disabled = true; error.textContent = screenshotStrings()[5];
         try {
           const prepared = [];
@@ -1836,11 +1849,15 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
           screenshots.push(...prepared);
           error.textContent = "";
         } catch { error.textContent = screenshotStrings()[3]; }
-        finally { processingScreenshots = false; input.disabled = false; renderScreenshotPreviews(); }
+        finally { processingScreenshots = false; input.disabled = screenshotLimit === 0; renderScreenshotPreviews(); }
       });
     }
     async function submitFeedback() {
       if (processingScreenshots || sendingFeedback) return;
+      if (screenshots.length > screenshotLimit) {
+        document.getElementById("screenshot-error").textContent = (quotaNotice[clientLang] || quotaNotice.en) + " (" + screenshotLimit + ")";
+        return;
+      }
       const t = getI18n(clientLang);
       const content = document.getElementById("content").value.trim();
       const email = document.getElementById("email").value.trim();
@@ -1904,10 +1921,18 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
             time: result.data?.time || new Date().toLocaleString()
           });
           screenshots = [];
+          if (Number.isInteger(result.data?.screenshot_remaining)) {
+            screenshotLimit = Math.min(3, result.data.screenshot_remaining);
+            document.getElementById("screenshot-input").disabled = screenshotLimit === 0;
+          }
           renderScreenshotPreviews();
           startCooldown(60);
         } else {
-          alert(result.error || "Submission failed. Please try again.");
+          if (result.code === "SCREENSHOT_DAILY_LIMIT" && Number.isInteger(result.remaining)) {
+            screenshotLimit = Math.max(0, Math.min(3, result.remaining));
+            document.getElementById("screenshot-input").disabled = screenshotLimit === 0;
+            document.getElementById("screenshot-error").textContent = (quotaNotice[clientLang] || quotaNotice.en) + " (" + screenshotLimit + ")";
+          } else alert(result.error || "Submission failed. Please try again.");
           btn.disabled = false;
           btnText.textContent = t.submitText;
         }
