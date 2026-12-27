@@ -1,106 +1,105 @@
-# Optional private screenshots
+# Optional private screenshots: Workers Free only
 
-This change is disabled by default, including in existing deployments. Text-only
-feedback continues without R2 or new credentials. Screenshots are user-selected,
-never automatic. The browser compresses JPEG/PNG/WebP to JPEG (max 1600 px
-long edge, 1 MiB per image, 3 images; 12 MiB maximum source image). It strips
-normal source metadata through canvas re-encoding. Ask users to remove private
-information before sending; never attach bank statements, health records, IDs,
-payment credentials or other sensitive customer data.
+No R2, paid storage, paid subscription, or billing activation is needed for
+this implementation. Use existing Workers Free with SQLite-backed Durable
+Objects. Do not deploy if the account or required service prompts for a paid
+plan, billing activation, or new charges. Cloudflare's
+[Durable Objects Free limits](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+apply across the account; exceeding Free plan limits causes requests to fail,
+not an automatic upgrade. Confirm actual plan and spare capacity before launch.
 
-The Worker validates count, body size, encoding and JPEG markers, rate-limits
-uploads, and writes screenshots to private R2. Before every write an atomic, global SQLite-backed Durable Object reserves a daily allowance: 6 images per network and 100 images system-wide, reset at midnight UTC. The 1 MiB/image maximum and 30-day lifecycle bound planned steady-state uploads to roughly 3 GiB, not a billing guarantee (expiration is asynchronous and free allowance is account-wide). Reservations are counted even if upload or ticket delivery later fails. Text-only feedback is unaffected. No raw IP or device identifier is stored in the quota: the IP is HMAC-hashed with a date and separate secret. As these apps do not share a login, a network quota is not an authenticated per-person quota; users sharing a network share the allowance. It only sends protected links
-to the existing GitHub issue. No image bytes go to Gemini, Sheets, the feedback
-list, analytics or the form success receipt. If GitHub rejects an attachment
-ticket, the Worker attempts to remove the stored objects and returns a retryable
-error; an R2 lifecycle rule covers abandoned objects. The owner must authenticate
-before downloading, even if the issue is public. The attachment URL is not a
-credential.
+## Limits and protection
 
-## Staging first; do not turn on production until tested
+- Optional user-selected JPG/PNG/WebP, re-encoded to JPEG at up to 1600 px long
+  edge and **512 KiB** per image. Normal source metadata is stripped by browser
+  canvas. Maximum 3 images per ticket, 6 images per network per UTC day, and
+  100 images across all apps per UTC day.
+- Since the apps do not share authenticated user accounts, a network quota
+  is not a per-person quota. The edge-provided IP is HMAC-hashed with a daily
+  salt and a separate secret; no raw IP or device fingerprint is persisted by
+  the quota code. Other platform logging is subject to account configuration.
+- A global SQLite-backed quota object atomically reserves allowance before
+  storage writes. Reservation counts even if subsequent upload or ticket
+  delivery fails. A second SQLite-backed object per UTC day caps storage at
+  100 images and 50 MiB. Planned live payload at the full 30-day retention is
+  about 1.5 GiB, within the 5 GB **account-wide** Free storage allowance if
+  adequate capacity remains; actual database overhead and cleanup timing vary.
+  Monitor account usage; never upgrade automatically. Rate limit is a separate
+  per-location short-window protection, not the global daily limit.
+- Screenshots are private. The issue receives a protected download link, not
+  image bytes. Images are never forwarded to Gemini, Sheets, analytics, the
+  feedback list or the submission receipt. Owner authenticates with a dedicated
+  viewer secret; no screenshot access via a public bucket.
+- A scheduled Durable Object alarm clears each day shard at 30 days from
+  UTC day start. Reads after the retention deadline are refused even if alarm
+  cleanup is delayed. Provider backups/PITR may have their own retention.
+  If issue delivery fails, attempt deletion of the corresponding objects.
+- On quota/storage failure or exhaustion, remove images and submit text.
+  Old SDKs and feature-disabled deployments remain text-only. No automatic
+  screenshot capture; tell visitors to conceal sensitive information first.
 
-1. Create a dedicated private R2 bucket, e.g. `feedback-hub-screenshots`, with
-   public access and public development URL disabled. Configure lifecycle
-   expiration after 30 days for prefix `screenshots/`. Check storage/operations
-   limits and any billing-account requirements before activation; free tier is
-   not an unconditional cost guarantee.
-2. In an isolated preview Worker, add the binding `FEEDBACK_SCREENSHOTS` to the
-   bucket, a rate-limit binding `SCREENSHOT_RATE_LIMIT` with an unused namespace
-   ID (initial 5 requests per 60 seconds per key per location), a SQLite-backed Durable Object binding `SCREENSHOT_QUOTA`, a separate random 32+ character secret `SCREENSHOT_QUOTA_SECRET`, and a secret
-   `SCREENSHOT_VIEW_PASSWORD` (random 32+ character ASCII password kept in the
-   owner's password manager). Use a restricted GitHub token for a **test-only**
-   repository, not any production app or existing public customer repository.
-3. Use a compatible Wrangler version or configure bindings in the dashboard;
-   the existing Wrangler 3 config remains unchanged. Example syntax for a
-   compatible current Wrangler (do not blindly copy the namespace):
+## Isolated preview and production gates
+
+1. Confirm account is on Workers Free, free storage/requests availability, and
+   that no paid enrollment is required. Use a separate preview Worker, no
+   production domains/routing or existing data. Never configure R2 for this feature.
+2. Use current compatible Wrangler config for the preview only. Existing
+   production `wrangler.toml` deliberately does not enable screenshot bindings. Add:
    ```toml
-   [[r2_buckets]]
-   binding = "FEEDBACK_SCREENSHOTS"
-   bucket_name = "feedback-hub-screenshots"
-
-   [[ratelimits]]
-   name = "SCREENSHOT_RATE_LIMIT"
-   namespace_id = "<unique numeric namespace ID>"
-   [ratelimits.simple]
-   limit = 5
-   period = 60
-
    [[durable_objects.bindings]]
    name = "SCREENSHOT_QUOTA"
    class_name = "ScreenshotQuota"
 
+   [[durable_objects.bindings]]
+   name = "SCREENSHOT_STORE"
+   class_name = "ScreenshotStore"
+
    [[migrations]]
-   tag = "screenshot-quota-v1"
-   new_sqlite_classes = ["ScreenshotQuota"]
+   tag = "screenshot-store-v1"
+   new_sqlite_classes = ["ScreenshotQuota", "ScreenshotStore"]
+
+   [[ratelimits]]
+   name = "SCREENSHOT_RATE_LIMIT"
+   namespace_id = "<unused numeric namespace>"
+   [ratelimits.simple]
+   limit = 5
+   period = 60
    ```
-   Append `ENABLE_SCREENSHOTS = "true"` to existing preview `[vars]` after
-   all bindings/secret are ready. Without all required config, feature is
-   hidden and direct upload is refused. Short-window rate limiting is per location; daily quotas are globally enforced by the Durable Object, fail closed on quota errors; monitor R2 usage and set a billing alert if available.
-4. Verify web and each SDK on actual devices: select from existing photos,
-   cancel, choose multiple files, compress, preview/remove, switch locale,
-   reject >3 images, test 6/network and 100/global quotas across concurrent requests, simulate offline and a storage/API failure, retry without
-   losing input, submit text only, and open the protected issue link. Confirm
-   401 without auth, successful owner-only download, and no attachment bytes
-   in GitHub/Sheets/Gemini or public routes. Confirm old embedded clients don't
-   show a dead picker.
-5. Before enabling production, update the site's privacy disclosure (purpose,
-   retention, storage, optional upload) and review policies for affected APPs.
-   H5 uses locally compiled static CSS rather than third-party runtime CSS scripts. Explicitly approve the production bucket, access
-   configuration and release. Use username `feedback-admin` and the secret
-   password to open protected links; don't put the password in links, issues,
-   frontend code, chat or SDK. If the feature needs to be paused set the flag
-   to false; the existing text flow continues. Restore secure viewer access
-   before requesting retained screenshots.
-6. R2 lifecycle expiration is asynchronous. Confirm actual deletion and
-   keep preview/production buckets separate.
+   Use random 32+ character distinct `SCREENSHOT_QUOTA_SECRET` and
+   `SCREENSHOT_VIEW_PASSWORD` via secure Worker Secrets; do not print them.
+   A restricted **test-only** GitHub token and test-only destination are required.
+   Set `ENABLE_SCREENSHOTS="true"` in preview vars only after all bindings
+   are verified. Without complete settings, the form hides image input and the
+   server refuses direct uploads. For production, follow SECRET_MIGRATION.md
+   and confirm existing bindings and actual delivery before merging or release.
+3. Verify selected real synthetic photos on the web and actual devices, cancel,
+   multi-file picker, compress, preview/remove, locale, invalid files, >3
+   images, per-network/global quota and text fallback, offline/retry, owner
+   download/401, cleanup and no leakage. Test expiration and quota outage.
+4. Update privacy disclosure and app policies before production; explicit
+   release approval required. Pause screenshots if Free plan headroom is low.
+   Use viewer username `feedback-admin` and dedicated secret; preserve text
+   support and other projects. Review existing dashboard access separately.
 
 ## SDK rollout
 
-- Web and React Native system-browser-based clients: the updated H5 form
-  becomes available when server config is enabled.
-- Android: update the copy-paste Kotlin SDK; the system document picker returns
-  selected content URIs via a platform Fragment, no extra broad storage
-  permission. Requires Android API 21+ for multiple-file chooser. Test Activity
-  rotation/cancellation and existing application-specific minSdk/compileSdk.
-- iOS: update Swift SDK so WKWebView opts in; verify photo picker on real iOS,
-  including prior SDKs. No automatic capture.
-- Flutter: add dependencies with the app's current toolchain using
-  `flutter pub add webview_flutter_android file_picker`; update
-  `feedback_hub.dart`. The Android controller handles file chooser with a
-  user-driven system picker, iOS uses WKWebView. No automatic capture.
-- Older embedded SDKs remain text-only until the client is updated; server
-  deployment by itself does not upgrade installed apps.
+- Web/RN system browser: updated form when server config is enabled.
+- Android: replace Kotlin SDK; test native system document picker, cancellation,
+  rotation, multi-selection on API 21+; no broad storage permissions.
+- iOS: replace Swift SDK; verify WKWebView picker with physical device.
+- Flutter: use current app toolchain to add `webview_flutter_android` and
+  `file_picker`; replace client, test Android and iOS pickers.
+- Older embedded SDKs remain text-only until upgraded.
 
-## Tests
+## Local tests (no cloud spend)
 
-`node test/screenshots_test.js` uses synthetic data and in-memory R2/GitHub
-mocks; never sends a production ticket. `node test/screenshots_browser_test.cjs`
-requires Playwright + Chromium (with `CHROMIUM_PATH` optional); it uses
-synthetic canvas pixels and intercepted network calls, and verifies select,
-compress, preview, delete, count limit, retry, text UI and language changes.
-Run `node test/screenshot_quota_test.js` for concurrent reservations, daily reset and HMAC tests. Run `node test/local_worker_test.js` after `npm ci` for actual local Workers runtime, SQLite Durable Object and emulated R2; GitHub and short-window rate limiter are mocked. Run actual device and isolated staging upload tests before enabling the flag.
+Run `npm ci`, `npm run test:screenshots`, `node test/local_worker_test.js`
+(actual local Workers runtime + SQLite quota/storage DOs; outbound GitHub and
+short-window limiter mocked), and `node test/screenshots_browser_test.cjs`
+with Playwright/Chromium. All use synthetic screenshots and test destinations.
+Native build/device and isolated deployed preview checks remain necessary.
 
-At baseline 33942ba, existing `npm test` fails 2 of 10 checks because the
+At baseline 33942ba, existing npm test fails 2 of 10 checks because the
 preceding source commit deliberately removed minimum-text-length and AI spam
 discard behavior while leaving old expectations. This change does not alter
-that policy or silently weaken test expectations.
+that policy or silently weaken those test expectations.

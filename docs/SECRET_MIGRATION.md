@@ -32,7 +32,7 @@ No binding or deployment changes have been made by this branch.
    reach a test GitHub issue and the expected test sheets. Never write test rows into
    live customer data without authorization.
 5. Before enabling screenshots, complete [SCREENSHOTS.md](SCREENSHOTS.md), separately
-   authorize bucket/retention and any charges, check access and privacy notices,
+   verify the Workers Free plan and quota/storage bindings; do not enable any paid services, check access and privacy notices,
    and verify on real supported client versions. Keep the flag off otherwise.
 6. Previously committed credentials may persist in Git history. Owner should review
    and rotate/revoke with a separately approved cutover; no automatic history rewrite

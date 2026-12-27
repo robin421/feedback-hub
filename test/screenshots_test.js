@@ -15,10 +15,14 @@ const env = {
   SCREENSHOT_QUOTA_SECRET: "synthetic-quota-secret-for-testing-only",
   SCREENSHOT_QUOTA: makeMockQuota(),
   SCREENSHOT_RATE_LIMIT: { limit: async () => ({ success: rateAllowed }) },
-  FEEDBACK_SCREENSHOTS: {
-    put: async (key, value) => stored.set(key, value),
-    get: async key => stored.has(key) ? { body: stored.get(key) } : null,
-    delete: async key => stored.delete(key)
+  SCREENSHOT_STORE:{
+    idFromName:name=>name,
+    get:()=>({fetch:async(url,opts)=>{
+      const key=new URL(url).pathname.slice(1);
+      if(opts.method==="PUT"){stored.set(key,opts.body);return new Response(null,{status:201});}
+      if(opts.method==="DELETE"){stored.delete(key);return new Response(null,{status:204});}
+      return stored.has(key)?new Response(opts.method==="HEAD"?null:stored.get(key)):new Response(null,{status:404});
+    }})
   }
 };
 // Synthetic JPEG marker fixture; the browser test uses a real encoded image.
@@ -95,7 +99,7 @@ try {
   assert.equal(r.status,200,"text still works after daily quota");
   r=await submit({screenshots:[jpeg]},{...env,SCREENSHOT_QUOTA:{idFromName:()=>1,get:()=>({fetch:async()=>{throw Error("synthetic unavailable")}})}});
   assert.equal(r.status,503);
-  assert.equal(stored.size,before,"quota failure must not write R2");
+  assert.equal(stored.size,before,"quota failure must not write storage");
   const large=await worker.fetch(new Request(base+"/api/submit",{method:"POST", body:"x".repeat(6*1024*1024)}),env);
   assert.equal(large.status,413);
   assert.equal(geminiCalls.length,0);

@@ -61,7 +61,7 @@ const assert = require("node:assert/strict");
     assert.equal(data.screenshots.length,1);
     const jpeg=Buffer.from(data.screenshots[0],"base64");
     assert.equal(jpeg[0],255);assert.equal(jpeg[1],216);
-    assert(jpeg.length <= 1024*1024);
+    assert(jpeg.length <= 512*1024);
   }
   assert.equal(await page.locator("#screenshot-preview img").count(),0);
   await page.evaluate(()=>localStorage.clear());

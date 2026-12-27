@@ -1,12 +1,13 @@
 import { dailyNetworkKey, reserveScreenshotQuota } from "./screenshot-quota.js";
+import {MAX_SCREENSHOT_BYTES, SCREENSHOT_KEY, screenshotStoreRequest} from "./screenshot-store.js";
 // Optional screenshot pipeline. Never send screenshot bytes or viewer credentials
 // to Gemini, GitHub, Sheets, telemetry, or the public feedback list.
 export const MAX_SCREENSHOTS = 3;
-export const MAX_SCREENSHOT_BYTES = 1024 * 1024;
-const MAX_REQUEST_BYTES = 5 * 1024 * 1024;
+export {MAX_SCREENSHOT_BYTES};
+const MAX_REQUEST_BYTES = 3 * 1024 * 1024;
 
 export function attachmentsEnabled(env) {
-  return !!(env?.ENABLE_SCREENSHOTS === "true" && env?.FEEDBACK_SCREENSHOTS && env?.SCREENSHOT_RATE_LIMIT && env?.SCREENSHOT_QUOTA &&
+  return !!(env?.ENABLE_SCREENSHOTS === "true" && env?.SCREENSHOT_STORE && env?.SCREENSHOT_RATE_LIMIT && env?.SCREENSHOT_QUOTA &&
     typeof env.SCREENSHOT_QUOTA_SECRET === "string" && env.SCREENSHOT_QUOTA_SECRET.length >= 32 &&
     typeof env.SCREENSHOT_VIEW_PASSWORD === "string" && env.SCREENSHOT_VIEW_PASSWORD.length >= 32 &&
     env?.GITHUB_TOKEN && !env.GITHUB_TOKEN.includes("your_token_here"));
@@ -50,7 +51,7 @@ function decodeJpeg(value) {
       value.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value))
     throw new AttachmentError("Invalid or oversized screenshot.");
   let bytes;
-  try { bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0)); }
+  try { const decoded=atob(value); bytes=new Uint8Array(decoded.length); for(let i=0;i<decoded.length;i++) bytes[i]=decoded.charCodeAt(i); }
   catch { throw new AttachmentError("Invalid screenshot."); }
   // Browser normalizes selected screenshots to JPEG. Treat bytes as untrusted
   // and serve only as an authenticated download, never as inline HTML.
@@ -62,7 +63,7 @@ function decodeJpeg(value) {
 }
 
 export async function validateScreenshots(payload, request, env) {
-  if (payload === undefined || (Array.isArray(payload) && payload.length === 0)) return {images:[],remaining:null};
+  if (payload === undefined || (Array.isArray(payload) && payload.length === 0)) return {images:[],remaining:null,day:null};
   if (!Array.isArray(payload) || payload.length > MAX_SCREENSHOTS)
     throw new AttachmentError("Attach at most 3 screenshots.");
   if (!attachmentsEnabled(env)) throw new AttachmentError("Screenshot uploads are unavailable; you can still send text feedback.", 503);
@@ -78,16 +79,17 @@ export async function validateScreenshots(payload, request, env) {
   try { quota = await reserveScreenshotQuota(env,key,images.length,day); }
   catch { throw new AttachmentError("Image quota unavailable. You can still submit text feedback.",503); }
   if (!quota.allowed) throw new AttachmentError("Daily image limit reached. Remove images to submit text feedback, or try tomorrow (UTC).",429,"SCREENSHOT_DAILY_LIMIT",quota.remaining);
-  return {images,remaining:quota.remaining};
+  return {images,remaining:quota.remaining,day};
 }
 
-export async function saveScreenshots(images, env) {
+export async function saveScreenshots(images, env, day) {
   const keys = [];
   try {
     for (const bytes of images) {
-      const key = "screenshots/" + crypto.randomUUID() + ".jpg";
+      const key = "screenshots/" + day + "/" + crypto.randomUUID() + ".jpg";
       keys.push(key);
-      await env.FEEDBACK_SCREENSHOTS.put(key, bytes, { httpMetadata: { contentType: "image/jpeg" } });
+      const res=await screenshotStoreRequest(env,key,"PUT",bytes);
+      if(res.status!==201) throw new Error("Private screenshot store rejected write");
     }
     return keys;
   } catch {
@@ -98,7 +100,7 @@ export async function saveScreenshots(images, env) {
 
 export async function discardScreenshots(keys, env) {
   if (!keys.length) return;
-  await Promise.allSettled(keys.map(key => env.FEEDBACK_SCREENSHOTS.delete(key)));
+  await Promise.allSettled(keys.map(key => screenshotStoreRequest(env,key,"DELETE")));
 }
 
 async function matchesPassword(header, env) {
@@ -120,7 +122,7 @@ async function matchesPassword(header, env) {
 export async function serveScreenshot(request, env, key) {
   const headers = { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox", "Referrer-Policy": "no-referrer" };
-  if (!attachmentsEnabled(env) || !/^screenshots\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/.test(key))
+  if (!attachmentsEnabled(env) || !SCREENSHOT_KEY.test(key))
     return new Response("Not found", { status: 404, headers });
   const keyHash = await dailyNetworkKey(request,env.SCREENSHOT_QUOTA_SECRET);
   const allowed = await env.SCREENSHOT_RATE_LIMIT.limit({ key: "read:" + keyHash });
@@ -129,8 +131,8 @@ export async function serveScreenshot(request, env, key) {
     return new Response("Sign in to view the private attachment", { status: 401, headers: {
       ...headers, "WWW-Authenticate": 'Basic realm="Feedback screenshot", charset="UTF-8"'
     }});
-  const object = await env.FEEDBACK_SCREENSHOTS.get(key);
-  if (!object) return new Response("Not found or expired", { status: 404, headers });
+  const object = await screenshotStoreRequest(env,key,request.method);
+  if (!object.ok) return new Response("Not found or expired", { status: object.status===404?404:503, headers });
   return new Response(request.method === "HEAD" ? null : object.body, { headers: {
     ...headers, "Content-Type": "image/jpeg", "Content-Disposition": 'attachment; filename="feedback-screenshot.jpg"'
   }});

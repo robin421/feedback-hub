@@ -1,4 +1,4 @@
-// Actual local Workers runtime, SQLite DO and emulated R2. All external fetches
+// Actual local Workers runtime, SQLite quota and screenshot DOs. All external fetches
 // denied except a synthetic GitHub response; no cloud resources or real tickets.
 import assert from "node:assert/strict";
 import {Miniflare} from "miniflare";
@@ -15,8 +15,7 @@ const mf=new Miniflare({
   bindings:{ENABLE_SCREENSHOTS:"true",GITHUB_TOKEN:"synthetic-local-token",
     GITHUB_DEFAULT_REPO:"test-owner/test-inbox",SCREENSHOT_VIEW_PASSWORD:password,
     SCREENSHOT_QUOTA_SECRET:"local-only-quota-secret-32-characters"},
-  r2Buckets:["FEEDBACK_SCREENSHOTS"],
-  durableObjects:{SCREENSHOT_QUOTA:{className:"ScreenshotQuota",useSQLite:true}}
+  durableObjects:{SCREENSHOT_QUOTA:{className:"ScreenshotQuota",useSQLite:true},SCREENSHOT_STORE:{className:"ScreenshotStore",useSQLite:true}}
 });
 const jpeg=Buffer.from([255,216,255,224,0,2,255,217]).toString("base64");
 const submit=(ip,count=3)=>mf.dispatchFetch("https://feedback.test/api/submit",{
@@ -29,10 +28,10 @@ try{
   assert.equal(concurrent.filter(r=>r.status===429).length,2);
   const denied=await submit("192.0.2.1",1);
   assert.equal((await denied.json()).remaining,0);
-  const bucket=await mf.getR2Bucket("FEEDBACK_SCREENSHOTS");
-  assert.equal((await bucket.list()).objects.length,6);
+  const keys=async()=> (await mf.dispatchFetch("https://feedback.test/__test/keys")).json();
+  assert.equal((await keys()).length,6);
   assert.equal((await submit("192.0.2.1",0)).status,200);
-  const first="https://feedback.test/private-attachment/"+(await bucket.list()).objects[0].key;
+  const first="https://feedback.test/private-attachment/"+(await keys())[0];
   assert.equal((await mf.dispatchFetch(first)).status,401);
   const download=await mf.dispatchFetch(first,{headers:{Authorization:"Basic "+Buffer.from("feedback-admin:"+password).toString("base64")}});
   assert.equal(download.status,200);
@@ -42,9 +41,16 @@ try{
   assert(others.every(r=>r.status===200));
   assert.equal((await submit("203.0.113.1",1)).status,200);
   assert.equal((await submit("203.0.113.2",1)).status,429);
-  assert.equal((await bucket.list()).objects.length,100);
+  assert.equal((await keys()).length,100);
+  const ns=await mf.getDurableObjectNamespace("SCREENSHOT_STORE");
+  const day=new Date().toISOString().slice(0,10);
+  const stub=ns.get(ns.idFromName("images:"+day));
+  const over=await stub.fetch("https://screenshots.internal/screenshots/"+day+"/00000000-0000-0000-0000-000000000000.jpg",{method:"PUT",body:Buffer.from(jpeg,"base64")});
+  assert.equal(over.status,429,"storage independently enforces 100/day");
+  const expired="2000-01-01";
+  assert.equal((await ns.get(ns.idFromName("images:"+expired)).fetch("https://screenshots.internal/screenshots/"+expired+"/00000000-0000-0000-0000-000000000000.jpg")).status,404);
   assert.equal((await submit("203.0.113.2",0)).status,200);
-  console.log("Real local Worker + SQLite Durable Object + emulated R2: concurrent network limit, hard 100/day global cap, authenticated download and text fallback passed.");
+  console.log("Real local Worker + SQLite quota and screenshot Durable Objects: concurrent network limit, hard 100/day global cap, authenticated download and text fallback passed.");
 } finally {
   await mf.dispose();
   await agent.close();

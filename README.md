@@ -48,7 +48,7 @@ flowchart TD
 
     subgraph GitHubMatrix["GitHub 代码资产矩阵"]
         R1["your-org/nnlink-repo (Issue)"]
-        R2["your-org/lockbox-repo (Issue)"]
+        SQLite Durable Objects (Workers Free)["your-org/lockbox-repo (Issue)"]
         R3["your-org/feedback-inbox (兜底 Issue)"]
         G_PROJ["GitHub Projects (v2) 跨仓库总看板"]
     end
@@ -66,11 +66,11 @@ flowchart TD
     W6 --> W7
 
     W7 -->|pkg: com.turboLink.fast| R1
-    W7 -->|pkg: ext.lockbox| R2
+    W7 -->|pkg: ext.lockbox| SQLite Durable Objects (Workers Free)
     W7 -->|未知 pkg 兜底| R3
 
     R1 -.->|label: user-feedback| G_PROJ
-    R2 -.->|label: user-feedback| G_PROJ
+    SQLite Durable Objects (Workers Free) -.->|label: user-feedback| G_PROJ
     R3 -.->|label: user-feedback| G_PROJ
 ```
 
@@ -241,4 +241,4 @@ See [screenshot setup and SDK migration](docs/SCREENSHOTS.md). Disabled until se
 
 ### Deployment security
 
-Before release, complete [sheet configuration migration](docs/SECRET_MIGRATION.md). Screenshots remain opt-in and disabled without the required private bindings. H5 CSS is compiled locally; regenerate it using `npm run build:css` after UI changes.
+Before release, complete [sheet configuration migration](docs/SECRET_MIGRATION.md). Screenshots remain opt-in and disabled without the required private free-plan bindings. H5 CSS is compiled locally; regenerate it using `npm run build:css` after UI changes.

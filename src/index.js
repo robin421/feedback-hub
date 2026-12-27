@@ -1,4 +1,5 @@
 export { ScreenshotQuota } from "./screenshot-quota.js";
+export { ScreenshotStore } from "./screenshot-store.js";
 import feedbackStyles from "./feedback-styles.js";
 import { attachmentsEnabled, readFeedbackJSON, AttachmentError, validateScreenshots, saveScreenshots, discardScreenshots, serveScreenshot } from "./attachments.js";
 
@@ -237,7 +238,7 @@ async function handleFeedbackSubmit(request, env) {
       );
     }
 
-    const {images:validatedScreenshots,remaining:screenshotRemaining} = await validateScreenshots(screenshots, request, env);
+    const {images:validatedScreenshots,remaining:screenshotRemaining,day:screenshotDay} = await validateScreenshots(screenshots, request, env);
 
     // 3. Gemini 智能分拣、翻译、严重级判定（不过滤任何用户反馈）
     const aiAnalysis = await analyzeWithGemini(trimmedContent, category, pkg, env);
@@ -261,7 +262,7 @@ async function handleFeedbackSubmit(request, env) {
       status: "待处理"
     };
 
-    const attachmentKeys = await saveScreenshots(validatedScreenshots, env);
+    const attachmentKeys = await saveScreenshots(validatedScreenshots, env, screenshotDay);
 
     // 7. 同步创建 GitHub Issue（如果配置了 GitHub Token 则自动推送）
     let issueResult = null;
@@ -1759,9 +1760,9 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
 
     // Keep attachment handling entirely local until the user submits.
     const screenshotCopy = {
-      en: ["Screenshots (optional)", "Up to 3 images; compressed before upload. Remove private information first. Stored privately for up to 30 days.", "Remove", "Could not prepare the image. Use JPG, PNG or WebP (max 12 MB before compression).", "At most 3 screenshots.", "Preparing screenshots…"],
-      zh: ["截图（选填）", "最多3张，上传前自动压缩。请先遮挡隐私信息，私密保存最长30天。", "删除", "无法处理图片，请选 JPG、PNG 或 WebP（压缩前不超过12 MB）。", "最多3张截图。", "正在处理截图…"],
-      "zh-tw": ["截圖（選填）", "最多3張，上傳前自動壓縮。請遮擋隱私資訊，私密保存最長30天。", "刪除", "無法處理圖片，請選 JPG、PNG 或 WebP（壓縮前不超過12 MB）。", "最多3張截圖。", "正在處理截圖…"],
+      en: ["Screenshots (optional)", "Up to 3 images; compressed to 512 KB or less before upload. Remove private information first. Stored privately for up to 30 days.", "Remove", "Could not prepare the image. Use JPG, PNG or WebP (max 12 MB before compression).", "At most 3 screenshots.", "Preparing screenshots…"],
+      zh: ["截图（选填）", "最多3张，每张自动压缩至512 KB以内。请先遮挡隐私信息，私密保存最长30天。", "删除", "无法处理图片，请选 JPG、PNG 或 WebP（压缩前不超过12 MB）。", "最多3张截图。", "正在处理截图…"],
+      "zh-tw": ["截圖（選填）", "最多3張，每張自動壓縮至512 KB以內。請遮擋隱私資訊，私密保存最長30天。", "刪除", "無法處理圖片，請選 JPG、PNG 或 WebP（壓縮前不超過12 MB）。", "最多3張截圖。", "正在處理截圖…"],
       ja: ["スクリーンショット（任意）", "最大3枚。送信前に圧縮します。個人情報を隠してください。非公開で最長30日保存。", "削除", "JPG、PNG、WebP（圧縮前12 MB以下）を選択してください。", "最大3枚です。", "画像処理中…"],
       ko: ["스크린샷(선택)", "최대 3장, 업로드 전에 압축합니다. 개인정보를 가려주세요. 최대 30일 비공개 보관.", "삭제", "JPG, PNG, WebP(압축 전 12MB 이하)를 선택해 주세요.", "최대 3장입니다.", "이미지 처리 중…"],
       es: ["Capturas (opcional)", "Hasta 3 imágenes, comprimidas antes de enviar. Oculta los datos privados. Conservación privada de hasta 30 días.", "Eliminar", "Usa JPG, PNG o WebP (máx. 12 MB antes de comprimir).", "Máximo 3 capturas.", "Preparando capturas…"],
@@ -1824,7 +1825,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
           ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
           const data = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
-          if (data && data.length <= 1398100) return data;
+          if (data && data.length <= 699048) return data;
           scale *= 0.75;
         }
         throw new Error();
