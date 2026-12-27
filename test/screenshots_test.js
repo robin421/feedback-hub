@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import worker from "../src/index.js";
+import { renderHTML } from "../src/index.js";
+const base = "https://feedback.example.com";
+const stored = new Map();
+const token = "local-test-token";
+const password = "local-only-test-password-32-characters";
+let rateAllowed = true, issueStatus = 201, issueBodies = [], geminiCalls = [];
+const env = {
+  ENABLE_SCREENSHOTS: "true",
+  GITHUB_TOKEN: token,
+  GITHUB_DEFAULT_REPO: "test-owner/test-repo",
+  SCREENSHOT_VIEW_PASSWORD: password,
+  SCREENSHOT_RATE_LIMIT: { limit: async () => ({ success: rateAllowed }) },
+  FEEDBACK_SCREENSHOTS: {
+    put: async (key, value) => stored.set(key, value),
+    get: async key => stored.has(key) ? { body: stored.get(key) } : null,
+    delete: async key => stored.delete(key)
+  }
+};
+// Synthetic JPEG marker fixture; the browser test uses a real encoded image.
+const jpeg = Buffer.from([255,216,255,224,0,2,255,217]).toString("base64");
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  if (String(url).startsWith("https://api.github.com/")) {
+    issueBodies.push(JSON.parse(opts.body));
+    return new Response(JSON.stringify({number: 123, html_url:"https://github.com/test-owner/test-repo/issues/123"}), {status:issueStatus});
+  }
+  geminiCalls.push(String(url)); throw Error("Unexpected external call");
+};
+const submit = async (extra={}, useEnv=env) => worker.fetch(new Request(base+"/api/submit", {
+  method:"POST", headers:{"Content-Type":"application/json","CF-Connecting-IP":"192.0.2.1"},
+  body:JSON.stringify({category:"Bug", content:"Test screenshot feedback", pkg:"test", ...extra})
+}), useEnv);
+try {
+  let r = await submit({}, {});
+  assert.equal(r.status,200);
+  assert.equal((await r.json()).data.attachment_count,0);
+  assert.equal(stored.size,0);
+  const old = await worker.fetch(new Request(base+"/?embed=1"), {});
+  assert.match(await old.text(), /SCREENSHOTS_ENABLED = false/);
+  const ready = await worker.fetch(new Request(base+"/"), env);
+  assert.match(await ready.text(), /SCREENSHOTS_ENABLED = true/);
+  r = await submit({screenshots:[jpeg]}, {});
+  assert.equal(r.status,503);
+  for(const screenshots of [[jpeg,jpeg,jpeg,jpeg],["%%%%"],["YWJj"],["A".repeat(1400000)],{}]) {
+    r = await submit({screenshots});
+    assert.equal(r.status,400);
+    assert.equal(stored.size,0);
+  }
+  r = await submit({screenshots:[jpeg],website_url:"bot"});
+  assert.equal(r.status,200);
+  assert.equal(stored.size,0);
+  rateAllowed=false;
+  r = await submit({screenshots:[jpeg]});
+  assert.equal(r.status,429);
+  rateAllowed=true;
+  issueStatus=500;
+  r=await submit({screenshots:[jpeg]});
+  assert.equal(r.status,503);
+  assert.equal(stored.size,0);
+  issueStatus=201;
+  r=await submit({screenshots:[jpeg,jpeg]});
+  assert.equal(r.status,200);
+  assert.equal((await r.json()).data.attachment_count,2);
+  assert.equal(stored.size,2);
+  const issue=issueBodies.at(-1);
+  assert(!JSON.stringify(issue).includes(jpeg));
+  assert(!JSON.stringify(issue).includes(password));
+  assert.match(issue.body,/https:\/\/feedback\.example\.com\/private-attachment\/screenshots\//);
+  const path=base+"/private-attachment/"+[...stored.keys()][0];
+  const get=async (auth) => worker.fetch(new Request(path,{headers:auth?{Authorization:auth}:{}}),env);
+  assert.equal((await get()).status,401);
+  assert.equal((await get("Basic "+btoa("feedback-admin:wrong"))).status,401);
+  r=await get("Basic "+btoa("feedback-admin:"+password));
+  assert.equal(r.status,200);
+  assert.equal(r.headers.get("cache-control"),"private, no-store");
+  assert.match(r.headers.get("content-disposition"),/^attachment/);
+  assert.equal(Buffer.from(await r.arrayBuffer()).toString("base64"),jpeg);
+  r=await worker.fetch(new Request(base+"/api/tickets"),env);
+  const text=await r.text();
+  assert(!text.includes(jpeg) && !text.includes(password));
+  const large=await worker.fetch(new Request(base+"/api/submit",{method:"POST", body:"x".repeat(6*1024*1024)}),env);
+  assert.equal(large.status,413);
+  assert.equal(geminiCalls.length,0);
+  const html=renderHTML({pkg:"test",ver:"1",os:"test",lang:"en",screenshotsEnabled:true});
+  assert.match(html,/id="screenshot-input"/);
+  for(const m of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) if(m[1].trim()) new Function(m[1]);
+  const malicious = renderHTML({pkg:"</script><script>bad()</script>",ver:'"',os:"test",lang:"en",customTitle:"</script><script>bad()</script>",screenshotsEnabled:true});
+  assert(!malicious.includes("<script>bad()</script>"));
+  for(const m of malicious.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) if(m[1].trim()) new Function(m[1]);
+  console.log("Screenshot API, private downloads, failure cleanup, body cap, rate limits and inline JS checks passed.");
+} finally { globalThis.fetch=realFetch; }

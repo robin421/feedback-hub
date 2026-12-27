@@ -233,3 +233,12 @@ FeedbackHub.open({
 
 ## 📄 开源许可
 MIT License.
+
+## Optional private screenshots
+
+See [screenshot setup and SDK migration](docs/SCREENSHOTS.md). Disabled until secure storage, owner authentication, rate limiting and staging checks are ready. Older embedded SDKs remain text-only.
+
+
+### Deployment security
+
+Before release, complete [sheet configuration migration](docs/SECRET_MIGRATION.md). Screenshots remain opt-in and disabled without the required private bindings. H5 CSS is compiled locally; regenerate it using `npm run build:css` after UI changes.

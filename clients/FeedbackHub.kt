@@ -3,6 +3,7 @@ package com.example.feedbackhub
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
+import android.app.Fragment
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -21,6 +22,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.ValueCallback
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -189,7 +191,7 @@ object FeedbackHub {
                 lang = finalLang,
                 baseUrl = baseUrl
             )
-        ).buildUpon().appendQueryParameter("embed", "1").build().toString()
+        ).buildUpon().appendQueryParameter("embed", "1").appendQueryParameter("attachments", "1").build().toString()
 
         val activity = context.findActivity()
         if (activity == null || activity.isFinishing) {
@@ -259,6 +261,7 @@ object FeedbackHub {
             if (isNight) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
         )
         private lateinit var webView: WebView
+        private var picker: FeedbackImagePickerFragment? = null
 
         private fun dp(value: Int): Int = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), activity.resources.displayMetrics
@@ -321,6 +324,25 @@ object FeedbackHub {
                 }
                 addJavascriptInterface(Bridge(), "FeedbackHubNative")
                 webChromeClient = object : WebChromeClient() {
+                    override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                        if (Uri.parse(view.url ?: "").host != allowedHost ||
+                            Uri.parse(view.url ?: "").scheme != "https" ||
+                            params.acceptTypes.none { it.startsWith("image/") }) {
+                            callback.onReceiveValue(null)
+                            return true
+                        }
+                        picker?.cancel()
+                        val fragment = FeedbackImagePickerFragment()
+                        picker = fragment
+                        fragment.callback = callback
+                        try {
+                            val manager = activity.fragmentManager
+                            manager.beginTransaction().add(fragment, "feedback-image-picker-" + System.nanoTime()).commit()
+                            manager.executePendingTransactions()
+                            fragment.choose()
+                        } catch (_: Exception) { fragment.cancel() }
+                        return true
+                    }
                     override fun onProgressChanged(view: WebView, newProgress: Int) {
                         progress.progress = newProgress
                         progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
@@ -373,6 +395,8 @@ object FeedbackHub {
                 }
             }
             dialog.setOnDismissListener {
+                picker?.cancel()
+                picker = null
                 webView.stopLoading()
                 webView.removeJavascriptInterface("FeedbackHubNative")
                 (webView.parent as? ViewGroup)?.removeView(webView)
@@ -397,5 +421,50 @@ object FeedbackHub {
                 }
             }
         }
+    }
+}
+
+// A platform fragment owns the result callback so hosts do not need to modify
+// their Activity, manifest, or grant broad photo/storage permissions.
+@Suppress("DEPRECATION")
+class FeedbackImagePickerFragment : Fragment() {
+    internal var callback: ValueCallback<Array<Uri>>? = null
+    private var finished = false
+    internal fun choose() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/jpeg", "image/png", "image/webp"))
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        try { startActivityForResult(intent, 4101) } catch (_: Exception) { cancel() }
+    }
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 4101) return
+        if (resultCode != Activity.RESULT_OK || data == null) { cancel(); return }
+        val items = mutableListOf<Uri>()
+        val clips = data.clipData
+        if (clips != null) for (i in 0 until clips.itemCount) items.add(clips.getItemAt(i).uri)
+        else data.data?.let { items.add(it) }
+        val safe = items.filter { it.scheme == "content" }.distinct()
+        finish(if (safe.isNotEmpty() && safe.size <= 3 && safe.size == items.size) safe.toTypedArray() else null)
+    }
+    internal fun cancel() = finish(null)
+    private fun finish(uris: Array<Uri>?) {
+        if (finished) return
+        finished = true
+        val cb = callback
+        callback = null
+        cb?.onReceiveValue(uris)
+        if (isAdded) fragmentManager?.beginTransaction()?.remove(this)?.commitAllowingStateLoss()
+    }
+    override fun onDestroy() {
+        if (!finished) {
+            finished = true
+            callback?.onReceiveValue(null)
+            callback = null
+        }
+        super.onDestroy()
     }
 }

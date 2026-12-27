@@ -157,7 +157,7 @@ public final class FeedbackHub {
             print("[FeedbackHub] Error: Invalid URL generated.")
             return
         }
-        components.percentEncodedQuery = (components.percentEncodedQuery ?? "") + "&embed=1"
+        components.percentEncodedQuery = (components.percentEncodedQuery ?? "") + "&embed=1&attachments=1"
         guard let embedUrl = components.url else { return }
 
         let feedbackVC = FeedbackWebViewController(url: embedUrl, onSubmitted: onSubmitted, onClose: onClose)

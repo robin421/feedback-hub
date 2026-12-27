@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
+import 'package:file_picker/file_picker.dart';
 
 /**
  * FeedbackHub - Flutter 跨平台接入客户端
@@ -18,6 +20,8 @@ import 'package:webview_flutter/webview_flutter.dart';
  * 依赖（在 pubspec.yaml 中添加）：
  * dependencies:
  *   webview_flutter: ^4.10.0
+ *   webview_flutter_android: (compatible with webview_flutter; use flutter pub add)
+ *   file_picker: (use flutter pub add file_picker)
  *   url_launcher: ^6.3.0   # 仅用于在系统中打开页面内的外部链接 / 降级打开
  */
 class FeedbackHub {
@@ -138,7 +142,7 @@ class FeedbackHub {
       extraData: extraData,
       lang: finalLang,
     );
-    final embedUri = uri.replace(queryParameters: {...uri.queryParameters, 'embed': '1'});
+    final embedUri = uri.replace(queryParameters: {...uri.queryParameters, 'embed': '1', if (Platform.isAndroid || Platform.isIOS) 'attachments': '1'});
 
     return Navigator.of(context).push<String>(
       MaterialPageRoute(
@@ -221,8 +225,27 @@ class _FeedbackHubPageState extends State<FeedbackHubPage> {
           launchUrl(target, mode: LaunchMode.externalApplication);
           return NavigationDecision.prevent;
         },
-      ))
-      ..loadRequest(widget.url);
+      ));
+    final platform = _controller.platform;
+    if (platform is AndroidWebViewController) {
+      platform.setOnShowFileSelector((params) async {
+        if (!mounted || !params.acceptTypes.any((t) => t.startsWith('image/'))) return <String>[];
+        try {
+          final currentUrl = Uri.tryParse(await _controller.currentUrl() ?? '');
+          if (currentUrl?.host != widget.url.host || currentUrl?.scheme != 'https') return <String>[];
+          final result = await FilePicker.platform.pickFiles(
+            type: FileType.custom,
+            allowedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
+            allowMultiple: true,
+            withData: false,
+          );
+          if (!mounted || result == null || result.files.length > 3) return <String>[];
+          return result.files.where((f) => f.path != null)
+              .map((f) => Uri.file(f.path!).toString()).toList();
+        } catch (_) { return <String>[]; }
+      });
+    }
+    _controller.loadRequest(widget.url);
   }
 
   void _onMessage(JavaScriptMessage message) {

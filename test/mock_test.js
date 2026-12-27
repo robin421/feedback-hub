@@ -51,11 +51,11 @@ runTest("GET / 页面渲染包含必要的安全字段、预期管理文案与 T
     os: "Android 14",
     lang: "zh",
     extra: '{"node":"hk-01"}',
-    tencentViewUrl: "https://docs.qq.com/sheet/DWndkdE1mTVZNSUtp"
+    tencentViewUrl: "https://docs.qq.com/sheet/example"
   });
 
   assert(html.includes("<!DOCTYPE html>"), "应该输出合法的 HTML5 骨架");
-  assert(html.includes("cdn.tailwindcss.com"), "应该包含 Tailwind CSS CDN");
+  assert(html.includes("data-feedback-styles") && !html.includes("cdn.tailwindcss.com"), "应使用自托管静态样式");
   assert(html.includes('name="website_url"'), "应该包含 Honeypot 蜜罐防刷字段");
   assert(html.includes("APP_CONFIG"), "应该包含客户端动态配置字典");
   assert(html.includes("不会进行人工一对一回复"), "应该在界面上包含去客服化预期管理文案");

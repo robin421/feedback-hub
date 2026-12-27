@@ -41,6 +41,6 @@
 
 ### 🛡️ 管理员专属后台（仅供您本人查看）
 - **您的 Google Sheets 专属工单汇总表**：
-  [https://docs.google.com/spreadsheets/d/1fTsinvOlJmJmRFKntivtfv3B-63kk2A4Y1MycmkM6oQ/edit](https://docs.google.com/spreadsheets/d/1fTsinvOlJmJmRFKntivtfv3B-63kk2A4Y1MycmkM6oQ/edit)
+  [(configured via Worker Secret)]((configured via Worker Secret))
 - **线上轻量多维筛选看板**：
   `https://feedback-hub.robin421.workers.dev/admin` (或 `/sheet`)

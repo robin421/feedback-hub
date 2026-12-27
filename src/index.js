@@ -1,3 +1,6 @@
+import feedbackStyles from "./feedback-styles.js";
+import { attachmentsEnabled, readFeedbackJSON, AttachmentError, validateScreenshots, saveScreenshots, discardScreenshots, serveScreenshot } from "./attachments.js";
+
 /**
  * Feedback Hub - Cloudflare Worker
  * 零维护、单向收集（免当客服）的集中式工单反馈中心
@@ -28,19 +31,22 @@ let IN_MEMORY_TICKETS = [
   }
 ];
 
-// 默认在线表格配置 (首选 Google Sheets)
-const DEFAULT_SHEET_CONFIG = {
-  viewUrl: "https://docs.google.com/spreadsheets/d/1fTsinvOlJmJmRFKntivtfv3B-63kk2A4Y1MycmkM6oQ/edit"
-};
-
-// 腾讯文档在线表格兼容配置
-const DEFAULT_TENCENT_CONFIG = {
-  url: "https://docs.qq.com/openapi/mcp",
-  token: "b0529a2f2599474aa265d522781c9c2b",
-  fileId: "ZwdtMfMVMIKi",
-  sheetId: "BB08J2",
-  viewUrl: "https://docs.qq.com/sheet/DWndkdE1mTVZNSUtp"
-};
+// All deployment-specific sheet configuration must come from runtime bindings.
+const TENCENT_ENDPOINT = "https://docs.qq.com/openapi/mcp";
+function getSheetViewUrl(env) {
+  const value = env?.GOOGLE_SHEET_VIEW_URL || env?.TENCENT_DOCS_VIEW_URL;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || !["docs.google.com", "docs.qq.com"].includes(url.hostname)) return "";
+    return url.href;
+  } catch { return ""; }
+}
+function getTencentConfig(env) {
+  const token = env?.TENCENT_DOCS_TOKEN;
+  const fileId = env?.TENCENT_DOCS_FILE_ID;
+  const sheetId = env?.TENCENT_DOCS_SHEET_ID;
+  return token && fileId && sheetId ? { token, fileId, sheetId } : null;
+}
 
 // 默认仓库映射表
 const DEFAULT_REPO_MAP = {
@@ -86,6 +92,10 @@ export default {
       return handleFeedbackSubmit(request, env);
     }
 
+    if (["GET", "HEAD"].includes(request.method) && url.pathname.startsWith("/private-attachment/")) {
+      return serveScreenshot(request, env, url.pathname.slice("/private-attachment/".length));
+    }
+
     // 404 兜底
     return new Response(JSON.stringify({ error: "Not Found" }), {
       status: 404,
@@ -125,7 +135,7 @@ function handleGetHome(url, env) {
   const desc = url.searchParams.get("desc") || "";
   const categories = url.searchParams.get("categories") || "";
   const placeholder = url.searchParams.get("placeholder") || "";
-  const sheetViewUrl = (env && (env.GOOGLE_SHEET_VIEW_URL || env.TENCENT_DOCS_VIEW_URL)) || DEFAULT_SHEET_CONFIG.viewUrl;
+  const sheetViewUrl = getSheetViewUrl(env);
 
   const html = renderHTML({
     pkg,
@@ -137,7 +147,8 @@ function handleGetHome(url, env) {
     customTitle: title,
     customDesc: desc,
     customCategories: categories,
-    customPlaceholder: placeholder
+    customPlaceholder: placeholder,
+    screenshotsEnabled: attachmentsEnabled(env)
   });
 
   return new Response(html, {
@@ -154,7 +165,7 @@ function handleGetHome(url, env) {
  * GET /sheet 处理：渲染内置的现代在线多维工单表格视图
  */
 function handleGetSheet(url, env) {
-  const sheetViewUrl = (env && (env.GOOGLE_SHEET_VIEW_URL || env.TENCENT_DOCS_VIEW_URL)) || DEFAULT_SHEET_CONFIG.viewUrl;
+  const sheetViewUrl = getSheetViewUrl(env);
   const html = renderSheetHTML({ sheetViewUrl });
   return new Response(html, {
     status: 200,
@@ -173,10 +184,10 @@ async function handleFeedbackSubmit(request, env) {
   try {
     let payload;
     try {
-      payload = await request.json();
+      payload = await readFeedbackJSON(request);
     } catch (e) {
-      return new Response(JSON.stringify({ success: false, error: "Invalid JSON body" }), {
-        status: 400,
+      return new Response(JSON.stringify({ success: false, error: e.message || "Invalid JSON body" }), {
+        status: e.status || 400,
         headers: { "Content-Type": "application/json", ...corsHeaders() }
       });
     }
@@ -190,6 +201,7 @@ async function handleFeedbackSubmit(request, env) {
       os = "Unknown",
       lang = "en",
       extra = null,
+      screenshots,
       website_url = "" // Honeypot 蜜罐字段
     } = payload;
 
@@ -224,6 +236,8 @@ async function handleFeedbackSubmit(request, env) {
       );
     }
 
+    const validatedScreenshots = await validateScreenshots(screenshots, request, env);
+
     // 3. Gemini 智能分拣、翻译、严重级判定（不过滤任何用户反馈）
     const aiAnalysis = await analyzeWithGemini(trimmedContent, category, pkg, env);
 
@@ -246,14 +260,7 @@ async function handleFeedbackSubmit(request, env) {
       status: "待处理"
     };
 
-    // 存入内存缓存（供内置 /sheet 查看）
-    IN_MEMORY_TICKETS.unshift(ticketRecord);
-    if (IN_MEMORY_TICKETS.length > 500) IN_MEMORY_TICKETS.pop();
-
-    // 6. 异步同步写入在线表格（支持 Google Sheets、飞书多维表格、腾讯文档）
-    syncToOnlineSheets(ticketRecord, env).catch(err => {
-      console.warn("[Online Sheets Sync Warning]", err.message);
-    });
+    const attachmentKeys = await saveScreenshots(validatedScreenshots, env);
 
     // 7. 同步创建 GitHub Issue（如果配置了 GitHub Token 则自动推送）
     let issueResult = null;
@@ -271,12 +278,23 @@ async function handleFeedbackSubmit(request, env) {
           lang,
           extra,
           aiAnalysis,
+          attachmentKeys,
+          attachmentOrigin: new URL(request.url).origin,
           env
         });
       } catch (err) {
         console.warn("[GitHub Issue Push Warning]", err.message);
       }
     }
+
+    if (attachmentKeys.length && !issueResult) {
+      await discardScreenshots(attachmentKeys, env);
+      throw new AttachmentError("Could not deliver the screenshot ticket. Please retry or remove screenshots.", 503);
+    }
+    // Preserve the existing text-only storage and online sheet behavior.
+    IN_MEMORY_TICKETS.unshift(ticketRecord);
+    if (IN_MEMORY_TICKETS.length > 500) IN_MEMORY_TICKETS.pop();
+    syncToOnlineSheets(ticketRecord, env).catch(err => console.warn("[Online Sheets Sync Warning]", err.message));
 
     return new Response(
       JSON.stringify({
@@ -287,6 +305,7 @@ async function handleFeedbackSubmit(request, env) {
           time: ticketRecord.time,
           category: ticketRecord.category,
           pkg: ticketRecord.pkg,
+          attachment_count: attachmentKeys.length,
           issue_number: issueResult?.number || null,
           issue_url: issueResult?.html_url || null
         }
@@ -297,6 +316,7 @@ async function handleFeedbackSubmit(request, env) {
       }
     );
   } catch (err) {
+    if (err instanceof AttachmentError) return new Response(JSON.stringify({success:false,error:err.message}), {status:err.status,headers:{"Content-Type":"application/json",...corsHeaders()}});
     console.error("[Submit Handler Error]", err);
     return new Response(
       JSON.stringify({
@@ -326,7 +346,7 @@ async function syncToOnlineSheets(ticket, env) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ticket),
         redirect: "follow"
-      }).catch(err => console.warn("[Google Sheets Sync Warning]", err.message))
+      }).catch(err => console.warn("[Google Sheets Sync Warning]"))
     );
   }
 
@@ -338,15 +358,15 @@ async function syncToOnlineSheets(ticket, env) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ticket)
-      }).catch(err => console.warn("[Feishu Sync Warning]", err.message))
+      }).catch(err => console.warn("[Feishu Sync Warning]"))
     );
   }
 
   // 3. 腾讯文档在线表格 (兼容已有通道)
-  if (env && env.TENCENT_DOCS_FILE_ID) {
+  if (getTencentConfig(env)) {
     syncPromises.push(
       appendRowToTencentSheet(ticket, env).catch(err => {
-        console.warn("[Tencent Docs Append Warning]", err.message);
+        console.warn("[Tencent Docs Append Warning]");
       })
     );
   }
@@ -367,12 +387,10 @@ function formatCurrentTime() {
  * 追加记录至腾讯文档在线表格（SHEET）
  */
 async function appendRowToTencentSheet(ticket, env) {
-  const token = (env && env.TENCENT_DOCS_TOKEN) || DEFAULT_TENCENT_CONFIG.token;
-  const fileId = (env && env.TENCENT_DOCS_FILE_ID) || DEFAULT_TENCENT_CONFIG.fileId;
-  const sheetId = (env && env.TENCENT_DOCS_SHEET_ID) || DEFAULT_TENCENT_CONFIG.sheetId;
-  const endpoint = DEFAULT_TENCENT_CONFIG.url;
-
-  if (!token || !fileId || !sheetId) return;
+  const config = getTencentConfig(env);
+  if (!config) return;
+  const { token, fileId, sheetId } = config;
+  const endpoint = TENCENT_ENDPOINT;
 
   // 1. 查找下一空行行号
   let nextRow = 1;
@@ -592,6 +610,8 @@ async function createGitHubIssue({
   lang,
   extra,
   aiAnalysis,
+  attachmentKeys = [],
+  attachmentOrigin = "",
   env
 }) {
   const token = env && env.GITHUB_TOKEN;
@@ -654,6 +674,7 @@ ${formattedExtra}
 
 > *本工单由 [Feedback-Hub](https://github.com) 自动分拣并推送到目标仓库。*`;
 
+  const attachmentSection = attachmentKeys.length ? "\n\n### Private screenshots\n" + attachmentKeys.map((key, i) => "- [Screenshot " + (i + 1) + "](" + attachmentOrigin + "/private-attachment/" + key + ") (owner authorization required)").join("\n") : "";
   const githubUrl = `https://api.github.com/repos/${targetRepo}/issues`;
 
   const response = await fetch(githubUrl, {
@@ -667,7 +688,7 @@ ${formattedExtra}
     },
     body: JSON.stringify({
       title: issueTitle,
-      body: issueBody,
+      body: issueBody + attachmentSection,
       labels: labels
     })
   });
@@ -685,7 +706,13 @@ ${formattedExtra}
  * 彻底消除移动端多余 Header，引入 Apple 原生拖拽手柄、分类精巧微图标、输入呼吸环与字数进度条、数字工单凭据 (Ticket Receipt Pass)
  * 支持各个 App 自定义工单内容（标题、描述、分类列表、占位符），并无缝支持客户端默认上传设备语言
  */
-function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "", customDesc = "", customCategories = "", customPlaceholder = "" }) {
+function htmlText(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+}
+function scriptJSON(value) {
+  return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+}
+function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "", customDesc = "", customCategories = "", customPlaceholder = "", screenshotsEnabled = false }) {
   const serverCustomConfig = {
     title: customTitle || "",
     desc: customDesc || "",
@@ -699,32 +726,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Feedback Hub - 用户反馈中心</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'media',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              50: '#eff6ff',
-              100: '#dbeafe',
-              200: '#bfdbfe',
-              500: '#3b82f6',
-              600: '#2563eb',
-              700: '#1d4ed8',
-              800: '#1e40af',
-              900: '#1e3a8a',
-            }
-          },
-          fontFamily: {
-            sans: ['-apple-system', 'BlinkMacSystemFont', '"SF Pro Text"', '"SF Pro Display"', '"PingFang SC"', '"Segoe UI"', 'Roboto', 'Helvetica', 'Arial', 'sans-serif'],
-            mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace']
-          }
-        }
-      }
-    }
-  </script>
+  <style data-feedback-styles>${feedbackStyles}</style>
   <style>
     body {
       -webkit-tap-highlight-color: transparent;
@@ -788,7 +790,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
                   </svg>
-                  <span id="badge-pkg">${pkg}</span>
+                  <span id="badge-pkg">${htmlText(pkg)}</span>
                 </span>
                 <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/60 dark:border-emerald-900/40">
                   <span class="relative flex h-2 w-2">
@@ -907,6 +909,14 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
               </div>
             </div>
 
+            <div id="screenshot-section" class="hidden mb-5">
+              <label for="screenshot-input" id="screenshot-label" class="block text-sm font-semibold mb-1.5"></label>
+              <input type="file" id="screenshot-input" accept="image/jpeg,image/png,image/webp" multiple class="block w-full text-sm file:mr-3 file:rounded-xl file:border-0 file:px-3 file:py-2 file:bg-brand-100 file:text-brand-800 dark:file:bg-slate-700 dark:file:text-slate-100" />
+              <p id="screenshot-hint" class="mt-2 text-xs text-slate-500 dark:text-slate-400"></p>
+              <div id="screenshot-preview" class="grid grid-cols-3 gap-2 mt-2"></div>
+              <p id="screenshot-error" role="status" class="text-xs text-rose-600 mt-1"></p>
+            </div>
+
             <!-- 3. 联系邮箱 (选填，带内联图标) -->
             <div class="mb-6">
               <label for="email" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5" id="label-email">
@@ -1011,7 +1021,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         <div class="grid grid-cols-2 gap-3 text-xs">
           <div class="p-2.5 rounded-xl bg-slate-50/70 dark:bg-slate-900/40 border border-slate-100 dark:border-slate-800">
             <span id="ticket-label-pkg" class="text-slate-400 text-[11px] block">所属应用</span>
-            <span id="ticket-pkg-display" class="font-semibold text-slate-800 dark:text-slate-200 truncate block mt-0.5">${pkg}</span>
+            <span id="ticket-pkg-display" class="font-semibold text-slate-800 dark:text-slate-200 truncate block mt-0.5">${htmlText(pkg)}</span>
           </div>
           <div class="p-2.5 rounded-xl bg-slate-50/70 dark:bg-slate-900/40 border border-slate-100 dark:border-slate-800">
             <span id="ticket-label-cat" class="text-slate-400 text-[11px] block">问题类别</span>
@@ -1073,7 +1083,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
   </main>
 
   <script>
-    const SERVER_CUSTOM_CONFIG = ${JSON.stringify(serverCustomConfig)};
+    const SCREENSHOTS_ENABLED = ${JSON.stringify(screenshotsEnabled)};
+    const SERVER_CUSTOM_CONFIG = ${scriptJSON(serverCustomConfig)};
     const APP_CONFIG = {
       "default": {
         name: {
@@ -1484,10 +1495,10 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     }
 
     const queryParams = new URLSearchParams(window.location.search);
-    const clientPkg = queryParams.get("pkg") || "${pkg}";
-    const clientVer = queryParams.get("ver") || "${ver}";
+    const clientPkg = queryParams.get("pkg") || ${scriptJSON(pkg || "default")};
+    const clientVer = queryParams.get("ver") || ${scriptJSON(ver || "1.0.0")};
     const clientOs = queryParams.get("os") || (navigator.userAgent.includes("Android") ? "Android" : navigator.userAgent.includes("iPhone") ? "iOS" : "Desktop Browser");
-    const rawParamLang = queryParams.get("lang") || "${lang}" || (typeof navigator !== "undefined" ? navigator.language : "en");
+    const rawParamLang = queryParams.get("lang") || ${scriptJSON(lang || "en")} || (typeof navigator !== "undefined" ? navigator.language : "en");
     let clientLang = normalizeLang(rawParamLang);
     const clientExtra = queryParams.get("extra") || "";
 
@@ -1532,6 +1543,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       initUI();
       checkRateLimit();
       initKeyboardShortcuts();
+      setupScreenshotInput();
     });
 
     function switchLanguage(targetLang) {
@@ -1540,6 +1552,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       const selector = document.getElementById("lang-selector");
       if (selector) selector.value = clientLang;
       initUI();
+      renderScreenshotTexts();
       if (lastTicketPayload) {
         renderSuccessTicket(lastTicketPayload);
       }
@@ -1560,7 +1573,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     }
 
     function initUI() {
-      const config = APP_CONFIG[clientPkg] || APP_CONFIG["default"];
+      const config = Object.prototype.hasOwnProperty.call(APP_CONFIG, clientPkg) ? APP_CONFIG[clientPkg] : APP_CONFIG["default"];
       const t = getI18n(clientLang);
 
       // 1. App 自定义标题：优先使用 App 传入的自定义标题，否则降级回退到产品配置多语言
@@ -1642,7 +1655,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
           <div class="category-icon-box w-7 h-7 rounded-lg flex items-center justify-center bg-white dark:bg-slate-800 shadow-2xs shrink-0 transition-transform group-hover:scale-105">
             \${iconSvg}
           </div>
-          <span class="category-name min-w-0 flex-1 text-sm font-medium leading-snug text-slate-700 dark:text-slate-300 break-words hyphens-auto">\${catName}</span>
+          <span class="category-name min-w-0 flex-1 text-sm font-medium leading-snug text-slate-700 dark:text-slate-300 break-words hyphens-auto"></span>
           <div class="category-check hidden w-4 h-4 rounded-full bg-brand-600 text-white flex items-center justify-center shrink-0">
             <svg class="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3">
               <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
@@ -1650,6 +1663,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
           </div>
         \`;
 
+        btn.querySelector(".category-name").textContent = catName;
         btn.onclick = () => selectCategory(catName, btn);
         categoryContainer.appendChild(btn);
 
@@ -1741,7 +1755,92 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       }, 1000);
     }
 
+    // Keep attachment handling entirely local until the user submits.
+    const screenshotCopy = {
+      en: ["Screenshots (optional)", "Up to 3 images; compressed before upload. Remove private information first. Stored privately for up to 30 days.", "Remove", "Could not prepare the image. Use JPG, PNG or WebP (max 12 MB before compression).", "At most 3 screenshots.", "Preparing screenshots…"],
+      zh: ["截图（选填）", "最多3张，上传前自动压缩。请先遮挡隐私信息，私密保存最长30天。", "删除", "无法处理图片，请选 JPG、PNG 或 WebP（压缩前不超过12 MB）。", "最多3张截图。", "正在处理截图…"],
+      "zh-tw": ["截圖（選填）", "最多3張，上傳前自動壓縮。請遮擋隱私資訊，私密保存最長30天。", "刪除", "無法處理圖片，請選 JPG、PNG 或 WebP（壓縮前不超過12 MB）。", "最多3張截圖。", "正在處理截圖…"],
+      ja: ["スクリーンショット（任意）", "最大3枚。送信前に圧縮します。個人情報を隠してください。非公開で最長30日保存。", "削除", "JPG、PNG、WebP（圧縮前12 MB以下）を選択してください。", "最大3枚です。", "画像処理中…"],
+      ko: ["스크린샷(선택)", "최대 3장, 업로드 전에 압축합니다. 개인정보를 가려주세요. 최대 30일 비공개 보관.", "삭제", "JPG, PNG, WebP(압축 전 12MB 이하)를 선택해 주세요.", "최대 3장입니다.", "이미지 처리 중…"],
+      es: ["Capturas (opcional)", "Hasta 3 imágenes, comprimidas antes de enviar. Oculta los datos privados. Conservación privada de hasta 30 días.", "Eliminar", "Usa JPG, PNG o WebP (máx. 12 MB antes de comprimir).", "Máximo 3 capturas.", "Preparando capturas…"],
+      de: ["Screenshots (optional)", "Bis zu 3 Bilder; vor dem Upload komprimiert. Private Daten verdecken. Privat bis zu 30 Tage gespeichert.", "Entfernen", "JPG, PNG oder WebP (max. 12 MB vor Komprimierung) auswählen.", "Maximal 3 Screenshots.", "Bilder werden vorbereitet…"],
+      fr: ["Captures d’écran (facultatif)", "3 images max., compressées avant l’envoi. Masquez les données privées. Stockage privé pendant 30 jours maximum.", "Supprimer", "Choisissez JPG, PNG ou WebP (12 Mo max. avant compression).", "3 captures maximum.", "Préparation des images…"]
+    };
+    let screenshots = [];
+    let processingScreenshots = false;
+    let sendingFeedback = false;
+    function screenshotStrings() { return screenshotCopy[clientLang] || screenshotCopy.en; }
+    function renderScreenshotTexts() {
+      const t = screenshotStrings();
+      document.getElementById("screenshot-label").textContent = t[0];
+      document.getElementById("screenshot-hint").textContent = t[1];
+      renderScreenshotPreviews();
+    }
+    function renderScreenshotPreviews() {
+      const holder = document.getElementById("screenshot-preview");
+      holder.replaceChildren();
+      screenshots.forEach((data, i) => {
+        const card = document.createElement("div");
+        const img = document.createElement("img");
+        img.src = "data:image/jpeg;base64," + data;
+        img.alt = screenshotStrings()[0] + " " + (i + 1);
+        img.className = "w-full h-20 object-contain rounded-lg border border-slate-200 dark:border-slate-700";
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = screenshotStrings()[2];
+        button.className = "block w-full text-xs py-2 text-rose-600 dark:text-rose-400";
+        button.onclick = () => { if (!sendingFeedback && !processingScreenshots) { screenshots.splice(i, 1); renderScreenshotPreviews(); } };
+        card.append(img, button);
+        holder.append(card);
+      });
+    }
+    async function compressScreenshot(file) {
+      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 12 * 1024 * 1024) throw new Error();
+      const url = URL.createObjectURL(file);
+      try {
+        const image = await new Promise((resolve, reject) => {
+          const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = url;
+        });
+        if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > 40000000) throw new Error();
+        const canvas = document.createElement("canvas");
+        let scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
+        for (let attempt = 0; attempt < 5; attempt++) {
+          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+          const data = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
+          if (data && data.length <= 1398100) return data;
+          scale *= 0.75;
+        }
+        throw new Error();
+      } finally { URL.revokeObjectURL(url); }
+    }
+    function setupScreenshotInput() {
+      const input = document.getElementById("screenshot-input");
+      // Older Android/Flutter WebViews have no file-picker callback. Don't show a dead control.
+      if (!SCREENSHOTS_ENABLED || (isEmbedded && queryParams.get("attachments") !== "1")) return;
+      document.getElementById("screenshot-section").classList.remove("hidden");
+      renderScreenshotTexts();
+      input.addEventListener("change", async () => {
+        if (processingScreenshots || sendingFeedback) return;
+        const files = Array.from(input.files || []);
+        input.value = "";
+        const error = document.getElementById("screenshot-error");
+        if (files.length + screenshots.length > 3) { error.textContent = screenshotStrings()[4]; return; }
+        processingScreenshots = true; input.disabled = true; error.textContent = screenshotStrings()[5];
+        try {
+          const prepared = [];
+          for (const file of files) prepared.push(await compressScreenshot(file));
+          screenshots.push(...prepared);
+          error.textContent = "";
+        } catch { error.textContent = screenshotStrings()[3]; }
+        finally { processingScreenshots = false; input.disabled = false; renderScreenshotPreviews(); }
+      });
+    }
     async function submitFeedback() {
+      if (processingScreenshots || sendingFeedback) return;
       const t = getI18n(clientLang);
       const content = document.getElementById("content").value.trim();
       const email = document.getElementById("email").value.trim();
@@ -1767,6 +1866,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       const btn = document.getElementById("btn-submit");
       const spinner = document.getElementById("submit-spinner");
       const btnText = document.getElementById("submit-text");
+      sendingFeedback = true;
+      document.getElementById("screenshot-input").disabled = true;
       btn.disabled = true;
       spinner.classList.remove("hidden");
       btnText.textContent = t.submittingText;
@@ -1780,7 +1881,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         os: clientOs,
         lang: clientLang,
         extra: clientExtra,
-        website_url: honeypot
+        website_url: honeypot,
+        ...(screenshots.length ? { screenshots: screenshots.slice() } : {})
       };
 
       try {
@@ -1801,6 +1903,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
             content: content,
             time: result.data?.time || new Date().toLocaleString()
           });
+          screenshots = [];
+          renderScreenshotPreviews();
           startCooldown(60);
         } else {
           alert(result.error || "Submission failed. Please try again.");
@@ -1814,6 +1918,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         btnText.textContent = t.submitText;
       } finally {
         spinner.classList.add("hidden");
+        sendingFeedback = false;
+        document.getElementById("screenshot-input").disabled = false;
       }
     }
 
@@ -1892,6 +1998,9 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     }
 
     function resetForm() {
+      screenshots = [];
+      document.getElementById("screenshot-error").textContent = "";
+      renderScreenshotPreviews();
       document.getElementById("content").value = "";
       document.getElementById("email").value = "";
       document.getElementById("char-count").textContent = "0 / 1000";
@@ -1916,25 +2025,7 @@ function renderSheetHTML({ sheetViewUrl }) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>在线工单表格看板 - Feedback Hub</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'media',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              50: '#eff6ff',
-              100: '#dbeafe',
-              500: '#3b82f6',
-              600: '#2563eb',
-              700: '#1d4ed8',
-            }
-          }
-        }
-      }
-    }
-  </script>
+  <style data-feedback-styles>${feedbackStyles}</style>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -1974,8 +2065,8 @@ function renderSheetHTML({ sheetViewUrl }) {
         >
           ← 反馈表单页
         </a>
-        <a
-          href="${sheetViewUrl}"
+        ${sheetViewUrl ? `<a
+          href="${sheetViewUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")}"
           target="_blank"
           rel="noopener noreferrer"
           class="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-sm flex items-center gap-1.5"
@@ -1984,7 +2075,7 @@ function renderSheetHTML({ sheetViewUrl }) {
           <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
           </svg>
-        </a>
+        </a>` : ""}
         <button
           onclick="exportCSV()"
           class="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition"
@@ -2195,7 +2286,5 @@ export {
   mapFallbackCategory,
   renderHTML,
   renderSheetHTML,
-  DEFAULT_REPO_MAP,
-  DEFAULT_SHEET_CONFIG,
-  DEFAULT_TENCENT_CONFIG
+  DEFAULT_REPO_MAP
 };
