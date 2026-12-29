@@ -7,7 +7,7 @@
  */
 
 export const DEFAULT_FEEDBACK_HUB_URL = 'https://feedback-hub.robin421.workers.dev';
-export const DEFAULT_TIMEOUT_MS = 15_000;
+export const DEFAULT_TIMEOUT_MS = 30_000;
 
 export type FeedbackValidationErrorCode =
   | 'invalid_category'
@@ -32,6 +32,8 @@ export interface FeedbackTicketInput {
   content: string;
   email?: string;
   extra?: Record<string, unknown> | string | null;
+  /** 截图：最多 3 张，每张为不超过 512 KB 的 JPEG 的 base64（不带 data: 前缀）。选图与压缩由 App 自己做。 */
+  screenshots?: string[];
 }
 
 export interface SubmitFeedbackOptions {
@@ -46,6 +48,10 @@ export interface SubmitFeedbackResult {
   issueNumber?: number | null;
   issueUrl?: string | null;
   error?: string;
+  /** 服务端错误代码（见 docs/API.md），用于显示 App 自己的文案 */
+  code?: string;
+  /** 今天还能上传的图片数 */
+  screenshotRemaining?: number | null;
   status?: number;
 }
 
@@ -53,10 +59,13 @@ interface FeedbackApiResponse {
   success?: boolean;
   message?: string;
   error?: string;
+  code?: string;
+  remaining?: number;
   data?: {
     ticket_id?: string;
     issue_number?: number | null;
     issue_url?: string | null;
+    screenshot_remaining?: number | null;
   };
 }
 
@@ -135,6 +144,7 @@ export async function submitFeedbackTicket(
     email: typeof input.email === 'string' ? input.email.trim() : '',
     extra: input.extra ?? null,
     website_url: '',
+    ...(input.screenshots?.length ? { screenshots: input.screenshots } : {}),
   };
 
   try {
@@ -161,6 +171,7 @@ export async function submitFeedbackTicket(
         ticketId: parsed?.data?.ticket_id,
         issueNumber: parsed?.data?.issue_number ?? null,
         issueUrl: parsed?.data?.issue_url ?? null,
+        ...(input.screenshots?.length ? { screenshotRemaining: parsed?.data?.screenshot_remaining ?? null } : {}),
         status: response.status,
       };
     }
@@ -168,6 +179,8 @@ export async function submitFeedbackTicket(
     return {
       ok: false,
       error: parsed?.error || parsed?.message || `HTTP ${response.status}`,
+      ...(parsed?.code ? { code: parsed.code } : {}),
+      ...(typeof parsed?.remaining === 'number' ? { screenshotRemaining: parsed.remaining } : {}),
       status: response.status,
     };
   } catch (err) {

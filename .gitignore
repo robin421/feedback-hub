@@ -13,3 +13,16 @@ Thumbs.db
 # 日志
 *.log
 npm-debug.log*
+
+# Stitch 设计缓存
+.stitch/
+
+# 前端构建产物与依赖
+web/node_modules/
+web/dist/
+
+# 本地数据库与 Python 缓存
+*.db
+*.db-wal
+*.db-shm
+__pycache__/

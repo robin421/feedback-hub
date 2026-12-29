@@ -1,3 +1,8 @@
+export { ScreenshotQuota } from "./screenshot-quota.js";
+export { ScreenshotStore } from "./screenshot-store.js";
+import feedbackStyles from "./feedback-styles.js";
+import { readFeedbackJSON, AttachmentError, validateScreenshots, saveScreenshots, discardScreenshots, serveScreenshot, requireAdmin, hasAdminToken } from "./attachments.js";
+
 /**
  * Feedback Hub - Cloudflare Worker
  * 零维护、单向收集（免当客服）的集中式工单反馈中心
@@ -28,19 +33,26 @@ let IN_MEMORY_TICKETS = [
   }
 ];
 
-// 默认在线表格配置 (首选 Google Sheets)
-const DEFAULT_SHEET_CONFIG = {
-  viewUrl: "https://docs.google.com/spreadsheets/d/1fTsinvOlJmJmRFKntivtfv3B-63kk2A4Y1MycmkM6oQ/edit"
-};
+// All deployment-specific sheet configuration must come from runtime bindings.
+const TENCENT_ENDPOINT = "https://docs.qq.com/openapi/mcp";
+function getSheetViewUrl(env) {
+  const value = env?.GOOGLE_SHEET_VIEW_URL || env?.TENCENT_DOCS_VIEW_URL;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || !["docs.google.com", "docs.qq.com"].includes(url.hostname)) return "";
+    return url.href;
+  } catch { return ""; }
+}
+function getTencentConfig(env) {
+  const token = env?.TENCENT_DOCS_TOKEN;
+  const fileId = env?.TENCENT_DOCS_FILE_ID;
+  const sheetId = env?.TENCENT_DOCS_SHEET_ID;
+  return token && fileId && sheetId ? { token, fileId, sheetId } : null;
+}
 
-// 腾讯文档在线表格兼容配置
-const DEFAULT_TENCENT_CONFIG = {
-  url: "https://docs.qq.com/openapi/mcp",
-  token: "b0529a2f2599474aa265d522781c9c2b",
-  fileId: "ZwdtMfMVMIKi",
-  sheetId: "BB08J2",
-  viewUrl: "https://docs.qq.com/sheet/DWndkdE1mTVZNSUtp"
-};
+function hasSheetChannel(env) {
+  return !!(env?.GOOGLE_SHEET_WEBHOOK_URL || env?.FEISHU_WEBHOOK_URL || getTencentConfig(env));
+}
 
 // 默认仓库映射表
 const DEFAULT_REPO_MAP = {
@@ -72,18 +84,23 @@ export default {
     }
 
     if ((request.method === "GET" || request.method === "HEAD") && (url.pathname === "/sheet" || url.pathname === "/admin")) {
-      return handleGetSheet(url, env);
+      return await requireAdmin(request, env) || handleGetSheet(url, env);
     }
 
     if (request.method === "GET" && url.pathname === "/api/tickets") {
-      return new Response(JSON.stringify({ success: true, data: IN_MEMORY_TICKETS }), {
+      const refusal = await hasAdminToken(request, env) ? null : await requireAdmin(request, env);
+      return refusal || new Response(JSON.stringify({ success: true, data: IN_MEMORY_TICKETS }), {
         status: 200,
-        headers: { "Content-Type": "application/json", ...corsHeaders() }
+        headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" }
       });
     }
 
     if (request.method === "POST" && url.pathname === "/api/submit") {
       return handleFeedbackSubmit(request, env);
+    }
+
+    if (["GET", "HEAD"].includes(request.method) && url.pathname.startsWith("/private-attachment/")) {
+      return serveScreenshot(request, env, url.pathname.slice("/private-attachment/".length));
     }
 
     // 404 兜底
@@ -113,7 +130,7 @@ function handleCORS() {
 }
 
 /**
- * GET / 处理：渲染移动端 + 桌面端自适应 H5 表单页面
+ * GET / 处理：H5 文字表单。仅为已发布的旧版 App 保留，新接入请直接调用 POST /api/submit（docs/API.md）
  */
 function handleGetHome(url, env) {
   const pkg = url.searchParams.get("pkg") || "default";
@@ -125,7 +142,7 @@ function handleGetHome(url, env) {
   const desc = url.searchParams.get("desc") || "";
   const categories = url.searchParams.get("categories") || "";
   const placeholder = url.searchParams.get("placeholder") || "";
-  const sheetViewUrl = (env && (env.GOOGLE_SHEET_VIEW_URL || env.TENCENT_DOCS_VIEW_URL)) || DEFAULT_SHEET_CONFIG.viewUrl;
+  const sheetViewUrl = getSheetViewUrl(env);
 
   const html = renderHTML({
     pkg,
@@ -154,7 +171,7 @@ function handleGetHome(url, env) {
  * GET /sheet 处理：渲染内置的现代在线多维工单表格视图
  */
 function handleGetSheet(url, env) {
-  const sheetViewUrl = (env && (env.GOOGLE_SHEET_VIEW_URL || env.TENCENT_DOCS_VIEW_URL)) || DEFAULT_SHEET_CONFIG.viewUrl;
+  const sheetViewUrl = getSheetViewUrl(env);
   const html = renderSheetHTML({ sheetViewUrl });
   return new Response(html, {
     status: 200,
@@ -173,10 +190,10 @@ async function handleFeedbackSubmit(request, env) {
   try {
     let payload;
     try {
-      payload = await request.json();
+      payload = await readFeedbackJSON(request);
     } catch (e) {
-      return new Response(JSON.stringify({ success: false, error: "Invalid JSON body" }), {
-        status: 400,
+      return new Response(JSON.stringify({ success: false, error: e.message || "Invalid JSON body", code: e.code }), {
+        status: e.status || 400,
         headers: { "Content-Type": "application/json", ...corsHeaders() }
       });
     }
@@ -190,6 +207,7 @@ async function handleFeedbackSubmit(request, env) {
       os = "Unknown",
       lang = "en",
       extra = null,
+      screenshots,
       website_url = "" // Honeypot 蜜罐字段
     } = payload;
 
@@ -224,6 +242,8 @@ async function handleFeedbackSubmit(request, env) {
       );
     }
 
+    const {images:validatedScreenshots,remaining:screenshotRemaining,day:screenshotDay} = await validateScreenshots(screenshots, request, env);
+
     // 3. Gemini 智能分拣、翻译、严重级判定（不过滤任何用户反馈）
     const aiAnalysis = await analyzeWithGemini(trimmedContent, category, pkg, env);
 
@@ -246,14 +266,7 @@ async function handleFeedbackSubmit(request, env) {
       status: "待处理"
     };
 
-    // 存入内存缓存（供内置 /sheet 查看）
-    IN_MEMORY_TICKETS.unshift(ticketRecord);
-    if (IN_MEMORY_TICKETS.length > 500) IN_MEMORY_TICKETS.pop();
-
-    // 6. 异步同步写入在线表格（支持 Google Sheets、飞书多维表格、腾讯文档）
-    syncToOnlineSheets(ticketRecord, env).catch(err => {
-      console.warn("[Online Sheets Sync Warning]", err.message);
-    });
+    const attachmentKeys = await saveScreenshots(validatedScreenshots, env, screenshotDay);
 
     // 7. 同步创建 GitHub Issue（如果配置了 GitHub Token 则自动推送）
     let issueResult = null;
@@ -271,12 +284,29 @@ async function handleFeedbackSubmit(request, env) {
           lang,
           extra,
           aiAnalysis,
+          attachmentKeys,
+          attachmentOrigin: new URL(request.url).origin,
           env
         });
       } catch (err) {
         console.warn("[GitHub Issue Push Warning]", err.message);
       }
     }
+
+    if (attachmentKeys.length && !issueResult) {
+      await discardScreenshots(attachmentKeys, env);
+      throw new AttachmentError("Could not deliver the screenshot ticket. Please retry or remove screenshots.", 503, "SCREENSHOT_UNAVAILABLE");
+    }
+    // GitHub is the only durable storage: never report success for a ticket that reached nowhere.
+    if (!issueResult && !hasSheetChannel(env)) {
+      return new Response(JSON.stringify({
+        success: false, code: "TICKET_NOT_DELIVERED", error: "Could not save your feedback. Please try again later."
+      }), { status: 503, headers: { "Content-Type": "application/json", ...corsHeaders() } });
+    }
+    // Preserve the existing text-only storage and online sheet behavior.
+    IN_MEMORY_TICKETS.unshift(ticketRecord);
+    if (IN_MEMORY_TICKETS.length > 500) IN_MEMORY_TICKETS.pop();
+    syncToOnlineSheets(ticketRecord, env).catch(err => console.warn("[Online Sheets Sync Warning]", err.message));
 
     return new Response(
       JSON.stringify({
@@ -287,6 +317,8 @@ async function handleFeedbackSubmit(request, env) {
           time: ticketRecord.time,
           category: ticketRecord.category,
           pkg: ticketRecord.pkg,
+          attachment_count: attachmentKeys.length,
+          screenshot_remaining: screenshotRemaining,
           issue_number: issueResult?.number || null,
           issue_url: issueResult?.html_url || null
         }
@@ -297,6 +329,7 @@ async function handleFeedbackSubmit(request, env) {
       }
     );
   } catch (err) {
+    if (err instanceof AttachmentError) return new Response(JSON.stringify({success:false,error:err.message,code:err.code,remaining:err.remaining}), {status:err.status,headers:{"Content-Type":"application/json",...corsHeaders()}});
     console.error("[Submit Handler Error]", err);
     return new Response(
       JSON.stringify({
@@ -326,7 +359,7 @@ async function syncToOnlineSheets(ticket, env) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ticket),
         redirect: "follow"
-      }).catch(err => console.warn("[Google Sheets Sync Warning]", err.message))
+      }).catch(err => console.warn("[Google Sheets Sync Warning]"))
     );
   }
 
@@ -338,15 +371,15 @@ async function syncToOnlineSheets(ticket, env) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ticket)
-      }).catch(err => console.warn("[Feishu Sync Warning]", err.message))
+      }).catch(err => console.warn("[Feishu Sync Warning]"))
     );
   }
 
   // 3. 腾讯文档在线表格 (兼容已有通道)
-  if (env && env.TENCENT_DOCS_FILE_ID) {
+  if (getTencentConfig(env)) {
     syncPromises.push(
       appendRowToTencentSheet(ticket, env).catch(err => {
-        console.warn("[Tencent Docs Append Warning]", err.message);
+        console.warn("[Tencent Docs Append Warning]");
       })
     );
   }
@@ -367,12 +400,10 @@ function formatCurrentTime() {
  * 追加记录至腾讯文档在线表格（SHEET）
  */
 async function appendRowToTencentSheet(ticket, env) {
-  const token = (env && env.TENCENT_DOCS_TOKEN) || DEFAULT_TENCENT_CONFIG.token;
-  const fileId = (env && env.TENCENT_DOCS_FILE_ID) || DEFAULT_TENCENT_CONFIG.fileId;
-  const sheetId = (env && env.TENCENT_DOCS_SHEET_ID) || DEFAULT_TENCENT_CONFIG.sheetId;
-  const endpoint = DEFAULT_TENCENT_CONFIG.url;
-
-  if (!token || !fileId || !sheetId) return;
+  const config = getTencentConfig(env);
+  if (!config) return;
+  const { token, fileId, sheetId } = config;
+  const endpoint = TENCENT_ENDPOINT;
 
   // 1. 查找下一空行行号
   let nextRow = 1;
@@ -592,6 +623,8 @@ async function createGitHubIssue({
   lang,
   extra,
   aiAnalysis,
+  attachmentKeys = [],
+  attachmentOrigin = "",
   env
 }) {
   const token = env && env.GITHUB_TOKEN;
@@ -654,6 +687,7 @@ ${formattedExtra}
 
 > *本工单由 [Feedback-Hub](https://github.com) 自动分拣并推送到目标仓库。*`;
 
+  const attachmentSection = attachmentKeys.length ? "\n\n### Private screenshots\n" + attachmentKeys.map((key, i) => "- [Screenshot " + (i + 1) + "](" + attachmentOrigin + "/private-attachment/" + key + ") (owner authorization required)").join("\n") : "";
   const githubUrl = `https://api.github.com/repos/${targetRepo}/issues`;
 
   const response = await fetch(githubUrl, {
@@ -667,7 +701,7 @@ ${formattedExtra}
     },
     body: JSON.stringify({
       title: issueTitle,
-      body: issueBody,
+      body: issueBody + attachmentSection,
       labels: labels
     })
   });
@@ -685,6 +719,12 @@ ${formattedExtra}
  * 彻底消除移动端多余 Header，引入 Apple 原生拖拽手柄、分类精巧微图标、输入呼吸环与字数进度条、数字工单凭据 (Ticket Receipt Pass)
  * 支持各个 App 自定义工单内容（标题、描述、分类列表、占位符），并无缝支持客户端默认上传设备语言
  */
+function htmlText(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+}
+function scriptJSON(value) {
+  return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+}
 function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "", customDesc = "", customCategories = "", customPlaceholder = "" }) {
   const serverCustomConfig = {
     title: customTitle || "",
@@ -699,32 +739,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>Feedback Hub - 用户反馈中心</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'media',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              50: '#eff6ff',
-              100: '#dbeafe',
-              200: '#bfdbfe',
-              500: '#3b82f6',
-              600: '#2563eb',
-              700: '#1d4ed8',
-              800: '#1e40af',
-              900: '#1e3a8a',
-            }
-          },
-          fontFamily: {
-            sans: ['-apple-system', 'BlinkMacSystemFont', '"SF Pro Text"', '"SF Pro Display"', '"PingFang SC"', '"Segoe UI"', 'Roboto', 'Helvetica', 'Arial', 'sans-serif'],
-            mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace']
-          }
-        }
-      }
-    }
-  </script>
+  <style data-feedback-styles>${feedbackStyles}</style>
   <style>
     body {
       -webkit-tap-highlight-color: transparent;
@@ -788,7 +803,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
                   <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
                   </svg>
-                  <span id="badge-pkg">${pkg}</span>
+                  <span id="badge-pkg">${htmlText(pkg)}</span>
                 </span>
                 <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/60 dark:border-emerald-900/40">
                   <span class="relative flex h-2 w-2">
@@ -1011,7 +1026,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         <div class="grid grid-cols-2 gap-3 text-xs">
           <div class="p-2.5 rounded-xl bg-slate-50/70 dark:bg-slate-900/40 border border-slate-100 dark:border-slate-800">
             <span id="ticket-label-pkg" class="text-slate-400 text-[11px] block">所属应用</span>
-            <span id="ticket-pkg-display" class="font-semibold text-slate-800 dark:text-slate-200 truncate block mt-0.5">${pkg}</span>
+            <span id="ticket-pkg-display" class="font-semibold text-slate-800 dark:text-slate-200 truncate block mt-0.5">${htmlText(pkg)}</span>
           </div>
           <div class="p-2.5 rounded-xl bg-slate-50/70 dark:bg-slate-900/40 border border-slate-100 dark:border-slate-800">
             <span id="ticket-label-cat" class="text-slate-400 text-[11px] block">问题类别</span>
@@ -1073,7 +1088,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
   </main>
 
   <script>
-    const SERVER_CUSTOM_CONFIG = ${JSON.stringify(serverCustomConfig)};
+    const SERVER_CUSTOM_CONFIG = ${scriptJSON(serverCustomConfig)};
     const APP_CONFIG = {
       "default": {
         name: {
@@ -1178,8 +1193,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "问题分类",
         categoryHint: "请选择最符合的一项",
         contentLabel: "详细描述",
-        contentPlaceholder: "请详细描述您遇到的问题现象、复现步骤或期望，帮助我们准确定位（10~1000字）...",
-        contentHint: "至少输入 10 个字符",
+        contentPlaceholder: "请详细描述您遇到的问题现象、复现步骤或期望，帮助我们准确定位（支持任意长度）...",
+        contentHint: "请输入反馈内容（不限字数）",
         clearText: "清空",
         emailLabel: "联系邮箱 (选填)",
         emailPlaceholder: "选填：仅在修复重大问题或需要补充信息时通知您",
@@ -1197,7 +1212,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "复制单号",
         summaryCopied: "凭证摘要已复制到剪贴板",
         selectCategoryError: "请选择一个问题分类",
-        contentLengthError: "内容长度需在 10 至 1000 字之间",
+        contentLengthError: "反馈内容不能为空",
         anonymous: "匿名提交",
         ticketIdLabel: "工单编号",
         pkgLabel: "所属应用",
@@ -1212,8 +1227,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "問題分類",
         categoryHint: "請選擇最符合的一項",
         contentLabel: "詳細描述",
-        contentPlaceholder: "請詳細描述您遇到的問題現象、復現步驟或期望，幫助我們準確定位（10~1000字）...",
-        contentHint: "至少輸入 10 個字符",
+        contentPlaceholder: "請詳細描述您遇到的問題現象、復現步驟或期望，幫助我們準確定位（支持任意長度）...",
+        contentHint: "請輸入反饋內容（不限字數）",
         clearText: "清空",
         emailLabel: "聯絡信箱 (選填)",
         emailPlaceholder: "選填：僅在修復重大問題或需要補充資訊時通知您",
@@ -1231,7 +1246,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "複製單號",
         summaryCopied: "憑證摘要已複製到剪貼簿",
         selectCategoryError: "請選擇一個問題分類",
-        contentLengthError: "內容長度需在 10 至 1000 字之間",
+        contentLengthError: "反饋內容不能為空",
         anonymous: "匿名提交",
         ticketIdLabel: "工單編號",
         pkgLabel: "所屬應用",
@@ -1246,8 +1261,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Category",
         categoryHint: "Select the most relevant",
         contentLabel: "Detailed Description",
-        contentPlaceholder: "Please describe what happened, steps to reproduce, or suggestions (10-1000 chars)...",
-        contentHint: "At least 10 characters required",
+        contentPlaceholder: "Please describe what happened, steps to reproduce, or suggestions (any length supported)...",
+        contentHint: "Please enter your feedback (no length limit)",
         clearText: "Clear",
         emailLabel: "Contact Email (Optional)",
         emailPlaceholder: "Optional: Only for critical updates or clarifications",
@@ -1265,7 +1280,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "Copy ID",
         summaryCopied: "Receipt summary copied to clipboard",
         selectCategoryError: "Please choose a category",
-        contentLengthError: "Description must be between 10 and 1000 characters",
+        contentLengthError: "Feedback content cannot be empty",
         anonymous: "Anonymous",
         ticketIdLabel: "Ticket ID",
         pkgLabel: "Product",
@@ -1280,8 +1295,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "カテゴリ",
         categoryHint: "最も当てはまるものを選択",
         contentLabel: "詳細な説明",
-        contentPlaceholder: "発生した現象、再現手順、またはご要望をご記入ください（10〜1000文字）...",
-        contentHint: "10文字以上入力してください",
+        contentPlaceholder: "発生した現象、再現手順、またはご要望をご記入ください（文字数制限なし）...",
+        contentHint: "フィードバック内容をご入力ください（文字数制限なし）",
         clearText: "クリア",
         emailLabel: "連絡先メールアドレス (任意)",
         emailPlaceholder: "任意：重要な修正や確認が必要な場合のみご連絡します",
@@ -1299,7 +1314,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "IDをコピー",
         summaryCopied: "控えの内容をクリップボードにコピーしました",
         selectCategoryError: "カテゴリを選択してください",
-        contentLengthError: "説明は10文字以上1000文字以内で入力してください",
+        contentLengthError: "フィードバック内容を入力してください",
         anonymous: "匿名",
         ticketIdLabel: "チケット番号",
         pkgLabel: "対象製品",
@@ -1314,8 +1329,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "카테고리",
         categoryHint: "가장 적합한 항목 선택",
         contentLabel: "상세 설명",
-        contentPlaceholder: "발생한 문제, 재현 단계 또는 건의사항을 자세히 적어주세요 (10~1000자)...",
-        contentHint: "최소 10자 이상 입력해주세요",
+        contentPlaceholder: "발생한 문제, 재현 단계 또는 건의사항을 자세히 적어주세요 (글자 수 제한 없음)...",
+        contentHint: "피드백 내용을 입력해주세요 (글자 수 제한 없음)",
         clearText: "지우기",
         emailLabel: "연락처 이메일 (선택)",
         emailPlaceholder: "선택사항: 중요한 수정사항이나 확인이 필요한 경우에만 연락드립니다",
@@ -1333,7 +1348,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "ID 복사",
         summaryCopied: "접수 요약이 클립보드에 복사되었습니다",
         selectCategoryError: "카테고리를 선택해주세요",
-        contentLengthError: "내용은 10자 이상 1000자 이하여야 합니다",
+        contentLengthError: "피드백 내용은 비워둘 수 없습니다",
         anonymous: "익명",
         ticketIdLabel: "티켓 번호",
         pkgLabel: "대상 제품",
@@ -1348,8 +1363,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Categoría",
         categoryHint: "Seleccione la más adecuada",
         contentLabel: "Descripción detallada",
-        contentPlaceholder: "Describa el problema, pasos para reproducirlo o sugerencias (10-1000 caracteres)...",
-        contentHint: "Se requieren al menos 10 caracteres",
+        contentPlaceholder: "Describa el problema, pasos para reproducirlo o sugerencias (sin límite de longitud)...",
+        contentHint: "Por favor, ingrese sus comentarios (sin límite de longitud)",
         clearText: "Borrar",
         emailLabel: "Correo de contacto (Opcional)",
         emailPlaceholder: "Opcional: solo para actualizaciones críticas o aclaraciones",
@@ -1367,7 +1382,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "Copiar ID",
         summaryCopied: "Resumen del comprobante copiado al portapapeles",
         selectCategoryError: "Seleccione una categoría",
-        contentLengthError: "La descripción debe tener entre 10 y 1000 caracteres",
+        contentLengthError: "El contenido no puede estar vacío",
         anonymous: "Anónimo",
         ticketIdLabel: "ID del ticket",
         pkgLabel: "Producto",
@@ -1382,8 +1397,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Kategorie",
         categoryHint: "Wählen Sie die passendste",
         contentLabel: "Detaillierte Beschreibung",
-        contentPlaceholder: "Beschreiben Sie das Problem, Reproduktionsschritte oder Vorschläge (10-1000 Zeichen)...",
-        contentHint: "Mindestens 10 Zeichen erforderlich",
+        contentPlaceholder: "Beschreiben Sie das Problem, Reproduktionsschritte oder Vorschläge (ohne Längenbegrenzung)...",
+        contentHint: "Bitte geben Sie Ihr Feedback ein (keine Längenbegrenzung)",
         clearText: "Löschen",
         emailLabel: "Kontakt-E-Mail (Optional)",
         emailPlaceholder: "Optional: Nur für wichtige Updates oder Rückfragen",
@@ -1401,7 +1416,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "ID kopieren",
         summaryCopied: "Belegzusammenfassung in die Zwischenablage kopiert",
         selectCategoryError: "Bitte wählen Sie eine Kategorie",
-        contentLengthError: "Die Beschreibung muss zwischen 10 und 1000 Zeichen lang sein",
+        contentLengthError: "Die Beschreibung darf nicht leer sein",
         anonymous: "Anonym",
         ticketIdLabel: "Ticket-ID",
         pkgLabel: "Produkt",
@@ -1416,8 +1431,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Catégorie",
         categoryHint: "Sélectionnez la plus pertinente",
         contentLabel: "Description détaillée",
-        contentPlaceholder: "Veuillez décrire le problème, les étapes de reproduction ou vos suggestions (10-1000 caractères)...",
-        contentHint: "Au moins 10 caractères requis",
+        contentPlaceholder: "Veuillez décrire le problème, les étapes de reproduction ou vos suggestions (sans limite de longueur)...",
+        contentHint: "Veuillez saisir votre retour (aucune limite de longueur)",
         clearText: "Effacer",
         emailLabel: "E-mail de contact (Optionnel)",
         emailPlaceholder: "Optionnel : uniquement pour les mises à jour critiques",
@@ -1435,7 +1450,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "Copier l'ID",
         summaryCopied: "Résumé du reçu copié dans le presse-papiers",
         selectCategoryError: "Veuillez choisir une catégorie",
-        contentLengthError: "La description doit contenir entre 10 et 1000 caractères",
+        contentLengthError: "La description ne peut pas être vide",
         anonymous: "Anonyme",
         ticketIdLabel: "N° de ticket",
         pkgLabel: "Produit",
@@ -1484,10 +1499,10 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     }
 
     const queryParams = new URLSearchParams(window.location.search);
-    const clientPkg = queryParams.get("pkg") || "${pkg}";
-    const clientVer = queryParams.get("ver") || "${ver}";
+    const clientPkg = queryParams.get("pkg") || ${scriptJSON(pkg || "default")};
+    const clientVer = queryParams.get("ver") || ${scriptJSON(ver || "1.0.0")};
     const clientOs = queryParams.get("os") || (navigator.userAgent.includes("Android") ? "Android" : navigator.userAgent.includes("iPhone") ? "iOS" : "Desktop Browser");
-    const rawParamLang = queryParams.get("lang") || "${lang}" || (typeof navigator !== "undefined" ? navigator.language : "en");
+    const rawParamLang = queryParams.get("lang") || ${scriptJSON(lang || "en")} || (typeof navigator !== "undefined" ? navigator.language : "en");
     let clientLang = normalizeLang(rawParamLang);
     const clientExtra = queryParams.get("extra") || "";
 
@@ -1560,7 +1575,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     }
 
     function initUI() {
-      const config = APP_CONFIG[clientPkg] || APP_CONFIG["default"];
+      const config = Object.prototype.hasOwnProperty.call(APP_CONFIG, clientPkg) ? APP_CONFIG[clientPkg] : APP_CONFIG["default"];
       const t = getI18n(clientLang);
 
       // 1. App 自定义标题：优先使用 App 传入的自定义标题，否则降级回退到产品配置多语言
@@ -1642,7 +1657,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
           <div class="category-icon-box w-7 h-7 rounded-lg flex items-center justify-center bg-white dark:bg-slate-800 shadow-2xs shrink-0 transition-transform group-hover:scale-105">
             \${iconSvg}
           </div>
-          <span class="category-name min-w-0 flex-1 text-sm font-medium leading-snug text-slate-700 dark:text-slate-300 break-words hyphens-auto">\${catName}</span>
+          <span class="category-name min-w-0 flex-1 text-sm font-medium leading-snug text-slate-700 dark:text-slate-300 break-words hyphens-auto"></span>
           <div class="category-check hidden w-4 h-4 rounded-full bg-brand-600 text-white flex items-center justify-center shrink-0">
             <svg class="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3">
               <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
@@ -1650,6 +1665,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
           </div>
         \`;
 
+        btn.querySelector(".category-name").textContent = catName;
         btn.onclick = () => selectCategory(catName, btn);
         categoryContainer.appendChild(btn);
 
@@ -1894,7 +1910,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     function resetForm() {
       document.getElementById("content").value = "";
       document.getElementById("email").value = "";
-      document.getElementById("char-count").textContent = "0 / 1000";
+      document.getElementById("char-count").textContent = "0";
       document.getElementById("char-progress").style.width = "0%";
       document.getElementById("btn-clear-content").classList.add("hidden");
       document.getElementById("form-card").classList.remove("hidden");
@@ -1916,25 +1932,7 @@ function renderSheetHTML({ sheetViewUrl }) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>在线工单表格看板 - Feedback Hub</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'media',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              50: '#eff6ff',
-              100: '#dbeafe',
-              500: '#3b82f6',
-              600: '#2563eb',
-              700: '#1d4ed8',
-            }
-          }
-        }
-      }
-    }
-  </script>
+  <style data-feedback-styles>${feedbackStyles}</style>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -1974,8 +1972,8 @@ function renderSheetHTML({ sheetViewUrl }) {
         >
           ← 反馈表单页
         </a>
-        <a
-          href="${sheetViewUrl}"
+        ${sheetViewUrl ? `<a
+          href="${sheetViewUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")}"
           target="_blank"
           rel="noopener noreferrer"
           class="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-sm flex items-center gap-1.5"
@@ -1984,7 +1982,7 @@ function renderSheetHTML({ sheetViewUrl }) {
           <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
           </svg>
-        </a>
+        </a>` : ""}
         <button
           onclick="exportCSV()"
           class="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition"
@@ -2195,7 +2193,5 @@ export {
   mapFallbackCategory,
   renderHTML,
   renderSheetHTML,
-  DEFAULT_REPO_MAP,
-  DEFAULT_SHEET_CONFIG,
-  DEFAULT_TENCENT_CONFIG
+  DEFAULT_REPO_MAP
 };

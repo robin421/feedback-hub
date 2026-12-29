@@ -14,3 +14,12 @@ GITHUB_DEFAULT_REPO=your-github-username/feedback-inbox
 
 # 4. (可选) 动态项目映射 JSON 字符串
 REPO_MAP_JSON={"com.turboLink.fast":"your-github-username/nnlink-repo","ext.lockbox":"your-github-username/lockbox-repo"}
+
+# Optional sheet integrations; use test-only destinations in local development.
+GOOGLE_SHEET_VIEW_URL=
+GOOGLE_SHEET_WEBHOOK_URL=
+FEISHU_WEBHOOK_URL=
+TENCENT_DOCS_VIEW_URL=
+TENCENT_DOCS_FILE_ID=
+TENCENT_DOCS_SHEET_ID=
+TENCENT_DOCS_TOKEN=

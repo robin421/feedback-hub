@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert";
+import "../clients/feedback-hub.js";
 import worker, {
   resolveTargetRepo,
   analyzeWithGemini,
@@ -11,6 +12,8 @@ import worker, {
   mapFallbackCategory,
   renderHTML
 } from "../src/index.js";
+
+const FeedbackHubWeb = globalThis.FeedbackHub;
 
 let passedCount = 0;
 let totalCount = 0;
@@ -51,11 +54,11 @@ runTest("GET / 页面渲染包含必要的安全字段、预期管理文案与 T
     os: "Android 14",
     lang: "zh",
     extra: '{"node":"hk-01"}',
-    tencentViewUrl: "https://docs.qq.com/sheet/DWndkdE1mTVZNSUtp"
+    tencentViewUrl: "https://docs.qq.com/sheet/example"
   });
 
   assert(html.includes("<!DOCTYPE html>"), "应该输出合法的 HTML5 骨架");
-  assert(html.includes("cdn.tailwindcss.com"), "应该包含 Tailwind CSS CDN");
+  assert(html.includes("data-feedback-styles") && !html.includes("cdn.tailwindcss.com"), "应使用自托管静态样式");
   assert(html.includes('name="website_url"'), "应该包含 Honeypot 蜜罐防刷字段");
   assert(html.includes("APP_CONFIG"), "应该包含客户端动态配置字典");
   assert(html.includes("不会进行人工一对一回复"), "应该在界面上包含去客服化预期管理文案");
@@ -118,22 +121,63 @@ await runAsyncTest("analyzeWithGemini 无 API Key 时应平滑降级并保证摘
   assert(["bug", "enhancement", "billing", "question"].includes(result.category_label));
 });
 
-// 5. 测试 Worker POST /api/submit 校验拦截
-await runAsyncTest("POST /api/submit 拒绝空内容或少于 10 字的提交", async () => {
-  const req = new Request("https://example.com/api/submit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      category: "Bug",
-      content: "太短" // 仅 2 个字
-    })
-  });
+// 5. 测试 Worker POST /api/submit 校验拦截与无长度限制
+await runAsyncTest("POST /api/submit 拒绝空内容/纯空白，且不限制输入长度（1字符与>2000字符均返回200）", async () => {
+  // 5.1 空内容 / 纯空白应返回 400
+  for (const emptyContent of ["", "   \n\t  "]) {
+    const emptyReq = new Request("https://example.com/api/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        category: "Bug",
+        content: emptyContent
+      })
+    });
+    const emptyRes = await worker.fetch(emptyReq, {});
+    assert.strictEqual(emptyRes.status, 400);
+    const emptyData = await emptyRes.json();
+    assert.strictEqual(emptyData.success, false);
+    assert.strictEqual(emptyData.error, "Feedback content cannot be empty.");
+  }
 
-  const res = await worker.fetch(req, {});
-  assert.strictEqual(res.status, 400);
-  const data = await res.json();
-  assert.strictEqual(data.success, false);
-  assert(data.error.includes("between 10 and 1000"));
+  // 5.2 1 个字符短内容与 >2000 字符超长内容均应返回 200
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("api.github.com/repos/")) {
+      return new Response(
+        JSON.stringify({ number: 200, html_url: "https://github.com/test/repo/issues/200" }),
+        { status: 201, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return originalFetch(url);
+  };
+
+  try {
+    const fakeEnv = { GITHUB_TOKEN: "mock-token", GITHUB_DEFAULT_REPO: "test/repo" };
+
+    const shortReq = new Request("https://example.com/api/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ category: "Bug", content: "卡" })
+    });
+    const shortRes = await worker.fetch(shortReq, fakeEnv);
+    assert.strictEqual(shortRes.status, 200);
+    const shortData = await shortRes.json();
+    assert.strictEqual(shortData.success, true);
+
+    const longContent = "a".repeat(2500);
+    const longReq = new Request("https://example.com/api/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ category: "Bug", content: longContent })
+    });
+    const longRes = await worker.fetch(longReq, fakeEnv);
+    assert.strictEqual(longRes.status, 200);
+    const longData = await longRes.json();
+    assert.strictEqual(longData.success, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 // 6. 测试 Honeypot 蜜罐防爬虫拦截（返回 200 假成功，不请求后端）
@@ -257,8 +301,8 @@ await runAsyncTest("POST /api/submit 全链路模拟：成功分发到目标仓�
   }
 });
 
-// 8. 测试垃圾信息过滤（is_spam === true 时静默拦截，不调用 GitHub API）
-await runAsyncTest("analyzeWithGemini 识别到恶意垃圾信息时，不创建 Issue 并返回 200", async () => {
+// 8. 测试不过滤任何用户反馈（即使 Gemini 标记 is_spam === true 也照常创建 Issue 并返回 200）
+await runAsyncTest("analyzeWithGemini 即使标记 is_spam 为 true，Worker 仍保留工单并创建 Issue", async () => {
   let githubCalled = false;
   const originalFetch = globalThis.fetch;
 
@@ -274,7 +318,7 @@ await runAsyncTest("analyzeWithGemini 识别到恶意垃圾信息时，不创建
                   {
                     text: JSON.stringify({
                       is_spam: true,
-                      summary_zh: "垃圾广告拦截",
+                      summary_zh: "疑似广告文本",
                       translation_zh: "Spam content",
                       severity: "low",
                       category_label: "question"
@@ -290,7 +334,10 @@ await runAsyncTest("analyzeWithGemini 识别到恶意垃圾信息时，不创建
     }
     if (urlStr.includes("api.github.com")) {
       githubCalled = true;
-      return new Response("{}", { status: 200 });
+      return new Response(
+        JSON.stringify({ number: 109, html_url: "https://github.com/test/repo/issues/109" }),
+        { status: 201, headers: { "Content-Type": "application/json" } }
+      );
     }
     return originalFetch(url);
   };
@@ -315,7 +362,7 @@ await runAsyncTest("analyzeWithGemini 识别到恶意垃圾信息时，不创建
     assert.strictEqual(res.status, 200);
     const data = await res.json();
     assert.strictEqual(data.success, true);
-    assert.strictEqual(githubCalled, false, "识别为垃圾信息时绝对不能调用 GitHub API 创建 Issue");
+    assert.strictEqual(githubCalled, true, "不过滤任何用户反馈，应正常调用 GitHub API 创建 Issue");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -351,6 +398,142 @@ await runAsyncTest("worker.fetch(GET /?title=...&categories=...) 正确将 Query
   assert(text.includes("ワークアウト改善"), "应包含 URL 解码后的自定义标题");
   assert(text.includes("記録エラー,新種目要望"), "应包含 URL 解码后的自定义分类");
   assert(text.includes("詳細を入力してください"), "应包含 URL 解码后的自定义占位符");
+});
+
+// 11. 测试 clients/feedback-hub.js 的 validate 与 submit 纯接口
+runTest("clients/feedback-hub.js validate 仅校验非空且不限制长度", () => {
+  assert.deepStrictEqual(FeedbackHubWeb.validate({ category: "", content: "ok" }), {
+    valid: false,
+    error: "invalid_category"
+  });
+  assert.deepStrictEqual(FeedbackHubWeb.validate({ category: "Bug", content: "   " }), {
+    valid: false,
+    error: "content_empty"
+  });
+  assert.deepStrictEqual(FeedbackHubWeb.validate({ category: "Bug", content: "a" }), {
+    valid: true
+  });
+  assert.deepStrictEqual(FeedbackHubWeb.validate({ category: "Bug", content: "x".repeat(3000) }), {
+    valid: true
+  });
+});
+
+await runAsyncTest("clients/feedback-hub.js submit 通过 Mock fetch 正确提交并返回结果", async () => {
+  let capturedUrl = null;
+  let capturedBody = null;
+
+  const mockFetch = async (url, options) => {
+    capturedUrl = url;
+    capturedBody = JSON.parse(options.body);
+    return new Response(
+      JSON.stringify({
+        success: true,
+        data: {
+          ticket_id: "FH-20261116-001",
+          issue_number: 301,
+          issue_url: "https://github.com/test/repo/issues/301"
+        }
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const result = await FeedbackHubWeb.submit(
+    {
+      pkg: "ext.lockbox",
+      ver: "1.2.3",
+      os: "macOS",
+      lang: "zh",
+      category: "功能建议",
+      content: "希望支持快捷键一键填充",
+      email: "dev@example.com",
+      extra: { vault: "default" }
+    },
+    {
+      baseUrl: "https://feedback-hub.example.com/",
+      fetchImpl: mockFetch
+    }
+  );
+
+  assert.strictEqual(capturedUrl, "https://feedback-hub.example.com/api/submit");
+  assert.strictEqual(capturedBody.pkg, "ext.lockbox");
+  assert.strictEqual(capturedBody.category, "功能建议");
+  assert.strictEqual(capturedBody.content, "希望支持快捷键一键填充");
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.ticketId, "FH-20261116-001");
+  assert.strictEqual(result.issueNumber, 301);
+  assert.strictEqual(result.issueUrl, "https://github.com/test/repo/issues/301");
+  assert.strictEqual(result.status, 200);
+
+  // 校验失败时不应发起请求
+  let calledOnInvalid = false;
+  const invalidRes = await FeedbackHubWeb.submit(
+    { category: "Bug", content: "  " },
+    { fetchImpl: async () => { calledOnInvalid = true; } }
+  );
+  assert.strictEqual(calledOnInvalid, false);
+  assert.strictEqual(invalidRes.ok, false);
+  assert.strictEqual(invalidRes.error, "content_empty");
+});
+
+// 13. 测试 Worker GET /api/tickets 强制鉴权拦截未授权访问
+await runAsyncTest("GET /api/tickets 未携带有效 ADMIN_TOKEN 时应返回 401", async () => {
+  const noAuthRes = await worker.fetch(new Request("https://example.com/api/tickets"), {
+    ADMIN_TOKEN: "secret-admin-token"
+  });
+  assert.strictEqual(noAuthRes.status, 401);
+
+  const okRes = await worker.fetch(
+    new Request("https://example.com/api/tickets", {
+      headers: { Authorization: "Bearer secret-admin-token" }
+    }),
+    { ADMIN_TOKEN: "secret-admin-token" }
+  );
+  assert.strictEqual(okRes.status, 200);
+});
+
+// 14. 即使旧的 VPS 变量还留在环境里，也不再转发
+await runAsyncTest("POST /api/submit 不再转发到 VPS，直接创建 GitHub Issue", async () => {
+  const originalFetch = globalThis.fetch;
+  const hosts = [];
+  globalThis.fetch = async (url) => {
+    hosts.push(new URL(String(url)).hostname);
+    return new Response(JSON.stringify({ number: 1, html_url: "https://github.com/test/repo/issues/1" }), { status: 201 });
+  };
+  try {
+    const res = await worker.fetch(
+      new Request("https://example.com/api/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pkg: "fitflow", category: "Bug", content: "直接进 GitHub" })
+      }),
+      { GITHUB_TOKEN: "mock-token", SYDNEY_UPSTREAM_URL: "https://vps.example.com" }
+    );
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(hosts, ["api.github.com"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// 15. GitHub 是唯一的持久存储，写入失败时不能假装成功
+await runAsyncTest("POST /api/submit GitHub 写入失败时返回 503 与 TICKET_NOT_DELIVERED", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("{}", { status: 500 });
+  try {
+    const res = await worker.fetch(
+      new Request("https://example.com/api/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pkg: "fitflow", category: "Bug", content: "没存进去" })
+      }),
+      { GITHUB_TOKEN: "mock-token" }
+    );
+    assert.strictEqual(res.status, 503);
+    assert.strictEqual((await res.json()).code, "TICKET_NOT_DELIVERED");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 console.log(`\n================ 测试完成: ${passedCount}/${totalCount} 用例全部通过 ================\n`);

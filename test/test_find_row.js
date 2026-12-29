@@ -1,7 +1,8 @@
 const URL = "https://docs.qq.com/openapi/mcp";
-const TOKEN = "b0529a2f2599474aa265d522781c9c2b";
-const FILE_ID = "ZwdtMfMVMIKi";
-const SHEET_ID = "BB08J2";
+const TOKEN = process.env.TENCENT_DOCS_TOKEN;
+const FILE_ID = process.env.TENCENT_DOCS_FILE_ID;
+const SHEET_ID = process.env.TENCENT_DOCS_SHEET_ID;
+if (!TOKEN || !FILE_ID || !SHEET_ID) throw new Error("Set test-only Tencent bindings before running this live diagnostic.");
 
 async function findNextEmptyRow() {
   const payload = {

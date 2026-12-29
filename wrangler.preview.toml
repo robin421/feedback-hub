@@ -1,0 +1,22 @@
+# 独立测试环境：所有工单只进私有仓库 feedback-inbox，不接线上表格。
+# npx wrangler deploy --config wrangler.preview.toml
+name = "feedback-hub-preview"
+main = "src/index.js"
+compatibility_date = "2024-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENABLE_SCREENSHOTS = "true"
+GITHUB_DEFAULT_REPO = "robin421/feedback-inbox"
+
+[[durable_objects.bindings]]
+name = "SCREENSHOT_QUOTA"
+class_name = "ScreenshotQuota"
+
+[[durable_objects.bindings]]
+name = "SCREENSHOT_STORE"
+class_name = "ScreenshotStore"
+
+[[migrations]]
+tag = "screenshot-store-v1"
+new_sqlite_classes = ["ScreenshotQuota", "ScreenshotStore"]
