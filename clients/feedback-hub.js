@@ -13,9 +13,10 @@
   } else {
     root.FeedbackHub = factory();
   }
-}(typeof self !== 'undefined' ? self : this, function () {
+}(typeof self !== 'undefined' ? self : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
 
   const DEFAULT_BASE_URL = 'https://feedback-hub.robin421.workers.dev';
+  const DEFAULT_TIMEOUT_MS = 30000;
 
   /**
    * 判断当前是否处于 WebExtension (Chrome/Edge Extension) 上下文
@@ -78,94 +79,135 @@
   }
 
   /**
-   * 构建反馈 URL
-   * 
-   * @param {Object} [options={}]
-   * @param {string} [options.baseUrl] - 自定义 Worker 基础 URL (默认使用内置生产域名)
-   * @param {string} [options.pkg] - 覆盖默认应用包名或标识 (例如 "ext.lockbox")
-   * @param {string} [options.ver] - 覆盖版本号
-   * @param {Array<string>|string} [options.categories] - App 自定义问题分类列表 (如 ["插件崩溃", "自动填充失效", "功能建议", "其他"])
-   * @param {string} [options.title] - App 自定义工单主标题 (如 "LockBox 插件支持中心")
-   * @param {string} [options.desc] - App 自定义工单副标题描述
-   * @param {string} [options.placeholder] - App 自定义输入框占位符
-   * @param {string} [options.lang] - 覆盖语言 (默认自动探测客户端设备系统语言)
-   * @param {Object} [options.extra] - 附加私有业务参数 (如 { syncStatus: "offline", vaultId: 102 })
+   * 校验工单分类与正文非空（不限制输入长度）
+   *
+   * @param {Object} input
+   * @param {string} [input.category]
+   * @param {string} [input.content]
+   * @returns {{ valid: boolean, error?: string }}
    */
-  async function buildUrl({
-    baseUrl = DEFAULT_BASE_URL,
-    pkg,
-    ver,
-    categories,
-    title,
-    desc,
-    placeholder,
-    lang,
-    extra
-  } = {}) {
-    const env = await detectEnvironment(pkg);
-    const finalPkg = pkg || env.pkg;
-    const finalVer = ver || env.ver;
-    const finalLang = (lang && typeof lang === 'string') ? lang.toLowerCase() : env.lang;
-
-    const url = new URL(baseUrl);
-    url.searchParams.set('pkg', finalPkg);
-    url.searchParams.set('ver', finalVer);
-    url.searchParams.set('os', env.os);
-    url.searchParams.set('lang', finalLang);
-
-    // 注入 App 自定义工单内容
-    if (Array.isArray(categories) && categories.length > 0) {
-      url.searchParams.set('categories', categories.join(','));
-    } else if (typeof categories === 'string' && categories.trim()) {
-      url.searchParams.set('categories', categories.trim());
+  function validate(input) {
+    if (!input || typeof input.category !== 'string' || input.category.trim().length === 0) {
+      return { valid: false, error: 'invalid_category' };
     }
-
-    if (title && typeof title === 'string' && title.trim()) {
-      url.searchParams.set('title', title.trim());
+    const trimmedContent = typeof input.content === 'string' ? input.content.trim() : '';
+    if (trimmedContent.length === 0) {
+      return { valid: false, error: 'content_empty' };
     }
-    if (desc && typeof desc === 'string' && desc.trim()) {
-      url.searchParams.set('desc', desc.trim());
-    }
-    if (placeholder && typeof placeholder === 'string' && placeholder.trim()) {
-      url.searchParams.set('placeholder', placeholder.trim());
-    }
-
-    if (extra && typeof extra === 'object') {
-      url.searchParams.set('extra', JSON.stringify(extra));
-    }
-
-    return url.toString();
+    return { valid: true };
   }
 
   /**
-   * 一键调起反馈页面
-   * 优先使用扩展自带的 chrome.tabs.create，Web 环境则使用 window.open
-   * 
-   * 极简示例（一行代码）：
-   * FeedbackHub.open();
-   * 
-   * 带业务参数示例：
-   * FeedbackHub.open({
-   *   pkg: "ext.lockbox",
-   *   extra: { autoFillSuccess: false, targetDomain: "example.com" }
-   * });
+   * 纯接口提交工单到 `/api/submit`（使用 fetch + AbortController，30 秒超时保护）
+   *
+   * @param {Object} input
+   * @param {string} input.category - 问题分类
+   * @param {string} input.content - 反馈正文（不限长度）
+   * @param {string} [input.pkg] - 应用包名/标识
+   * @param {string} [input.ver] - 应用版本
+   * @param {string} [input.os] - 操作系统信息
+   * @param {string} [input.lang] - 语言代码
+   * @param {string} [input.email] - 联系邮箱
+   * @param {Object|string|null} [input.extra] - 附加业务参数
+   * @param {string[]} [input.screenshots] - 最多 3 张，每张为不超过 512 KB 的 JPEG 的 base64，不带 data: 前缀（见 docs/API.md）
+   * @param {Object} [options={}]
+   * @param {string} [options.baseUrl] - 自定义 Worker 基础 URL
+   * @param {number} [options.timeoutMs] - 超时毫秒数（默认 30000）
+   * @param {Function} [options.fetchImpl] - 自定义 fetch 实现（便于测试注入）
+   * @returns {Promise<{ ok: boolean, ticketId?: string, issueNumber?: number|null, issueUrl?: string|null, error?: string, code?: string, screenshotRemaining?: number|null, status?: number }>}
    */
-  async function open(options = {}) {
-    const targetUrl = await buildUrl(options);
-
-    if (isExtensionEnvironment() && chrome.tabs && chrome.tabs.create) {
-      chrome.tabs.create({ url: targetUrl });
-      return;
+  async function submit(input, options = {}) {
+    const validation = validate(input);
+    if (!validation.valid) {
+      return { ok: false, error: validation.error };
     }
 
-    if (typeof window !== 'undefined') {
-      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    const fetchFn = options.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+    if (typeof fetchFn !== 'function') {
+      return { ok: false, error: 'fetch_unavailable' };
+    }
+
+    const env = await detectEnvironment(input.pkg);
+    const rawBaseUrl = (options.baseUrl && typeof options.baseUrl === 'string' && options.baseUrl.trim())
+      ? options.baseUrl.trim()
+      : DEFAULT_BASE_URL;
+    const endpoint = `${rawBaseUrl.replace(/\/+$/, '')}/api/submit`;
+    const timeoutMs = (typeof options.timeoutMs === 'number' && options.timeoutMs > 0)
+      ? options.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+
+    const body = {
+      pkg: (typeof input.pkg === 'string' && input.pkg.trim()) ? input.pkg.trim() : env.pkg,
+      ver: (typeof input.ver === 'string' && input.ver.trim()) ? input.ver.trim() : env.ver,
+      os: (typeof input.os === 'string' && input.os.trim()) ? input.os.trim() : env.os,
+      lang: (typeof input.lang === 'string' && input.lang.trim()) ? input.lang.trim().toLowerCase() : env.lang,
+      category: input.category.trim(),
+      content: input.content.trim(),
+      email: typeof input.email === 'string' ? input.email.trim() : '',
+      extra: input.extra !== undefined ? input.extra : null,
+      website_url: ''
+    };
+    if (Array.isArray(input.screenshots) && input.screenshots.length > 0) {
+      body.screenshots = input.screenshots;
+    }
+
+    try {
+      const response = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify(body),
+        signal: controller ? controller.signal : undefined
+      });
+
+      let parsed = null;
+      try {
+        parsed = await response.json();
+      } catch (_) {
+        parsed = null;
+      }
+
+      if (response.ok && (!parsed || parsed.success !== false)) {
+        return {
+          ok: true,
+          ticketId: parsed && parsed.data ? parsed.data.ticket_id : undefined,
+          issueNumber: parsed && parsed.data && parsed.data.issue_number !== undefined ? parsed.data.issue_number : null,
+          issueUrl: parsed && parsed.data && parsed.data.issue_url !== undefined ? parsed.data.issue_url : null,
+          screenshotRemaining: parsed?.data?.screenshot_remaining ?? null,
+          status: response.status
+        };
+      }
+
+      return {
+        ok: false,
+        error: (parsed && (parsed.error || parsed.message)) || `HTTP ${response.status}`,
+        code: parsed?.code,
+        screenshotRemaining: parsed?.remaining ?? null,
+        status: response.status
+      };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { ok: false, error: 'timeout' };
+      }
+      if (err && err.message) {
+        return { ok: false, error: err.message };
+      }
+      return { ok: false, error: 'network_error' };
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
   return {
     detectEnvironment,
-    buildUrl,
-    open
+    validate,
+    submit
   };
 }));

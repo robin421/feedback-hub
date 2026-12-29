@@ -1,37 +1,81 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'package:webview_flutter/webview_flutter.dart';
-import 'package:webview_flutter_android/webview_flutter_android.dart';
-import 'package:file_picker/file_picker.dart';
+/// 自动采集的设备与环境信息
+class FeedbackDeviceInfo {
+  const FeedbackDeviceInfo({
+    required this.pkg,
+    required this.ver,
+    required this.os,
+    required this.lang,
+  });
 
-/**
- * FeedbackHub - Flutter 跨平台接入客户端
- * 
- * 适用于独立开发者多产品矩阵：在 Android、iOS、macOS、Windows、Web 上均可便捷接入。
- * 1. 默认自动采集并上传设备真实系统语言 (zh-CN, zh-TW, en, ja, ko, es, de, fr 等)
- * 2. 默认自动组装底层操作系统与硬件环境参数
- * 3. 支持 App 自主按产品深度自定义工单内容：自定义分类列表 (categories)、自定义标题 (title)、自定义描述 (desc)、自定义输入占位 (placeholder)
- * 4. 支持附加业务私有字典 (extraData)
- * 5. 在 App 内以原生页面 (WebView) 打开，不跳出 App；支持提交成功 / 关闭回调
- *
- * 依赖（在 pubspec.yaml 中添加）：
- * dependencies:
- *   webview_flutter: ^4.10.0
- *   webview_flutter_android: (compatible with webview_flutter; use flutter pub add)
- *   file_picker: (use flutter pub add file_picker)
- *   url_launcher: ^6.3.0   # 仅用于在系统中打开页面内的外部链接 / 降级打开
- */
+  final String pkg;
+  final String ver;
+  final String os;
+  final String lang;
+}
+
+/// 表单字段校验结果
+class FeedbackValidationResult {
+  const FeedbackValidationResult({
+    required this.valid,
+    this.error,
+  });
+
+  final bool valid;
+  final String? error;
+}
+
+/// 工单提交结果
+class FeedbackSubmitResult {
+  const FeedbackSubmitResult({
+    required this.ok,
+    this.ticketId,
+    this.issueNumber,
+    this.issueUrl,
+    this.error,
+    this.status,
+    this.code,
+    this.screenshotRemaining,
+  });
+
+  final bool ok;
+  final String? ticketId;
+  final int? issueNumber;
+  final String? issueUrl;
+  final String? error;
+  final int? status;
+
+  /// 服务端错误代码，见 docs/API.md，用于显示 App 自己的文案
+  final String? code;
+
+  /// 今天还能上传的图片数
+  final int? screenshotRemaining;
+}
+
+/// FeedbackHub - Flutter / Dart 纯接口客户端（无内置 UI，零第三方依赖）
+///
+/// 仅依赖 Dart 标准库 (`dart:async`, `dart:convert`, `dart:io`)：
+/// 1. 自动采集设备操作系统与真实系统语言（zh, zh-tw, en, ja, ko, es, de, fr 等）
+/// 2. 提供纯数据校验（仅校验非空，不限制内容长度）与基于 HttpClient 的工单提交接口
+/// 3. 不提供任何内置 Scaffold / WebView UI，由接入方自由定制原生界面与交互
 class FeedbackHub {
-  /// 默认 Cloudflare Workers 生产环境线上域名
+  /// 默认线上地址（Cloudflare Worker）
   static const String defaultBaseUrl = 'https://feedback-hub.robin421.workers.dev';
+
+  /// 默认网络请求超时时间
+  static const Duration defaultTimeout = Duration(seconds: 30);
 
   /// 自动探测设备当前真实系统语言并规范化为核心 8 语种代码
   static String detectDeviceLanguage() {
-    final locale = Platform.localeName.toLowerCase().replaceAll('_', '-'); // 如 zh_Hant_TW -> zh-hant-tw
-    if (locale.startsWith('zh-tw') || locale.startsWith('zh-hk') || locale.startsWith('zh-mo') || locale.startsWith('zh-hant')) {
+    final locale = Platform.localeName.toLowerCase().replaceAll('_', '-');
+    if (locale.startsWith('zh-tw') ||
+        locale.startsWith('zh-hk') ||
+        locale.startsWith('zh-mo') ||
+        locale.startsWith('zh-hant')) {
       return 'zh-tw';
     } else if (locale.startsWith('zh')) {
       return 'zh';
@@ -50,257 +94,140 @@ class FeedbackHub {
     }
   }
 
-  /// 构建反馈中心目标 URI
-  ///
-  /// [packageName]: 应用包名/Bundle ID (如 "com.turboLink.fast")
-  /// [categories]: App 自定义问题分类列表 (如 ["视频黑屏", "滤镜失效", "音频错位", "功能建议"])
-  /// [title]: App 自定义工单主标题 (如 "视频剪辑用户反馈")
-  /// [desc]: App 自定义工单副标题描述 (如 "遇到转码或播放异常请直接提交")
-  /// [placeholder]: App 自定义输入框占位提示语
-  /// [appVersion]: 应用版本号 (如 "1.2.0")
-  /// [extraData]: 附加业务参数 Map (如 {"uid": "user_88", "region": "APAC"})
-  /// [lang]: 界面语言 (默认 null，自动探测并上传真实设备语言)
-  /// [baseUrl]: 自定义 Worker 基础 URL (默认使用内置生产域名)
-  static Uri buildUri({
+  /// 采集当前应用与设备环境信息
+  static FeedbackDeviceInfo collectDeviceInfo({
     required String packageName,
     String appVersion = '1.0.0',
-    List<String>? categories,
-    String? title,
-    String? desc,
-    String? placeholder,
-    Map<String, dynamic>? extraData,
     String? lang,
-    String baseUrl = defaultBaseUrl,
   }) {
     final osInfo = '${Platform.operatingSystem} ${Platform.operatingSystemVersion}';
-    final finalLang = (lang != null && lang.trim().isNotEmpty) ? lang.trim().toLowerCase() : detectDeviceLanguage();
+    final finalLang = (lang != null && lang.trim().isNotEmpty)
+        ? lang.trim().toLowerCase()
+        : detectDeviceLanguage();
 
-    final queryParams = <String, String>{
-      'pkg': packageName,
-      'ver': appVersion,
-      'os': osInfo,
-      'lang': finalLang,
-    };
-
-    // 注入 App 自定义工单配置
-    if (categories != null && categories.isNotEmpty) {
-      queryParams['categories'] = categories.join(',');
-    }
-    if (title != null && title.trim().isNotEmpty) {
-      queryParams['title'] = title.trim();
-    }
-    if (desc != null && desc.trim().isNotEmpty) {
-      queryParams['desc'] = desc.trim();
-    }
-    if (placeholder != null && placeholder.trim().isNotEmpty) {
-      queryParams['placeholder'] = placeholder.trim();
-    }
-
-    if (extraData != null && extraData.isNotEmpty) {
-      queryParams['extra'] = jsonEncode(extraData);
-    }
-
-    final baseUri = Uri.parse(baseUrl);
-    return baseUri.replace(queryParameters: queryParams);
+    return FeedbackDeviceInfo(
+      pkg: packageName.trim().isEmpty ? 'default' : packageName.trim(),
+      ver: appVersion.trim().isEmpty ? '1.0.0' : appVersion.trim(),
+      os: osInfo,
+      lang: finalLang,
+    );
   }
 
-  /// 在 App 内打开反馈中心（原生 WebView 页面，不跳出 App）
-  ///
-  /// 示例用法：
-  /// ```dart
-  /// final ticketId = await FeedbackHub.open(
-  ///   context,
-  ///   packageName: 'com.yourcompany.app',
-  ///   title: '我的应用用户反馈',
-  ///   categories: ['功能卡顿', '闪退崩溃', '产品建议', '其他'],
-  ///   extraData: {'plan': 'premium'},
-  /// );
-  /// // ticketId 为 null 表示用户未提交就关闭了页面
-  /// ```
-  static Future<String?> open(
-    BuildContext context, {
+  /// 校验分类与反馈内容非空（不限制输入长度）
+  static FeedbackValidationResult validate({
+    required String? category,
+    required String? content,
+  }) {
+    if (category == null || category.trim().isEmpty) {
+      return const FeedbackValidationResult(valid: false, error: 'invalid_category');
+    }
+    if (content == null || content.trim().isEmpty) {
+      return const FeedbackValidationResult(valid: false, error: 'content_empty');
+    }
+    return const FeedbackValidationResult(valid: true);
+  }
+
+  /// [screenshots] 截图：最多 3 张，每张为重新编码过的 JPEG，不超过 512 KB（见 docs/API.md）
+  /// 提交工单到 `/api/submit`（基于 `dart:io` HttpClient，30 秒超时保护）
+  static Future<FeedbackSubmitResult> submit({
     required String packageName,
+    required String category,
+    required String content,
     String appVersion = '1.0.0',
-    List<String>? categories,
-    String? title,
-    String? desc,
-    String? placeholder,
+    String? email,
     Map<String, dynamic>? extraData,
     String? lang,
     String baseUrl = defaultBaseUrl,
-    void Function(String ticketId)? onSubmitted,
-  }) {
-    final finalLang = (lang != null && lang.trim().isNotEmpty) ? lang.trim().toLowerCase() : detectDeviceLanguage();
-    final uri = buildUri(
-      baseUrl: baseUrl,
+    Duration timeout = defaultTimeout,
+    List<Uint8List> screenshots = const [],
+  }) async {
+    final validation = validate(category: category, content: content);
+    if (!validation.valid) {
+      return FeedbackSubmitResult(ok: false, error: validation.error);
+    }
+
+    final deviceInfo = collectDeviceInfo(
       packageName: packageName,
       appVersion: appVersion,
-      categories: categories,
-      title: title,
-      desc: desc,
-      placeholder: placeholder,
-      extraData: extraData,
-      lang: finalLang,
+      lang: lang,
     );
-    final embedUri = uri.replace(queryParameters: {...uri.queryParameters, 'embed': '1', if (Platform.isAndroid || Platform.isIOS) 'attachments': '1'});
 
-    return Navigator.of(context).push<String>(
-      MaterialPageRoute(
-        fullscreenDialog: true,
-        builder: (_) => FeedbackHubPage(
-          url: embedUri,
-          title: toolbarTitle(finalLang),
-          onSubmitted: onSubmitted,
-        ),
-      ),
-    );
-  }
+    final normalizedBase = baseUrl.trim().isEmpty
+        ? defaultBaseUrl
+        : baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final endpoint = Uri.parse('$normalizedBase/api/submit');
+    final effectiveTimeout = timeout > Duration.zero ? timeout : defaultTimeout;
 
-  /// 备用方案：使用系统浏览器打开（会跳出 App）
-  static Future<bool> openInBrowser(Uri uri) {
-    return launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
+    final payload = <String, dynamic>{
+      'pkg': deviceInfo.pkg,
+      'ver': deviceInfo.ver,
+      'os': deviceInfo.os,
+      'lang': deviceInfo.lang,
+      'category': category.trim(),
+      'content': content.trim(),
+      'email': email?.trim() ?? '',
+      'extra': extraData,
+      'website_url': '',
+      if (screenshots.isNotEmpty)
+        'screenshots': screenshots.map(base64Encode).toList(),
+    };
 
-  static String toolbarTitle(String lang) {
-    switch (lang) {
-      case 'zh':
-        return '意见反馈';
-      case 'zh-tw':
-        return '意見回饋';
-      case 'ja':
-        return 'フィードバック';
-      case 'ko':
-        return '피드백';
-      case 'es':
-        return 'Comentarios';
-      case 'fr':
-        return 'Commentaires';
-      default:
-        return 'Feedback';
-    }
-  }
-}
-
-/// 内置反馈页面：AppBar + 进度条 + WebView
-///
-/// 关闭页面时通过 Navigator.pop 返回已提交的工单号（未提交则为 null）。
-class FeedbackHubPage extends StatefulWidget {
-  const FeedbackHubPage({
-    super.key,
-    required this.url,
-    required this.title,
-    this.onSubmitted,
-  });
-
-  final Uri url;
-  final String title;
-  final void Function(String ticketId)? onSubmitted;
-
-  @override
-  State<FeedbackHubPage> createState() => _FeedbackHubPageState();
-}
-
-class _FeedbackHubPageState extends State<FeedbackHubPage> {
-  late final WebViewController _controller;
-  int _progress = 0;
-  String? _ticketId;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(Colors.transparent)
-      ..addJavaScriptChannel('FeedbackHubNative', onMessageReceived: _onMessage)
-      ..setNavigationDelegate(NavigationDelegate(
-        onProgress: (p) {
-          if (mounted) setState(() => _progress = p);
-        },
-        // 只允许在反馈服务域名内跳转，其它链接 (邮件、外链等) 交给系统处理
-        onNavigationRequest: (request) {
-          final target = Uri.tryParse(request.url);
-          if (target == null || target.host == widget.url.host || target.scheme == 'about') {
-            return NavigationDecision.navigate;
-          }
-          launchUrl(target, mode: LaunchMode.externalApplication);
-          return NavigationDecision.prevent;
-        },
-      ));
-    final platform = _controller.platform;
-    if (platform is AndroidWebViewController) {
-      platform.setOnShowFileSelector((params) async {
-        if (!mounted || !params.acceptTypes.any((t) => t.startsWith('image/'))) return <String>[];
-        try {
-          final currentUrl = Uri.tryParse(await _controller.currentUrl() ?? '');
-          if (currentUrl?.host != widget.url.host || currentUrl?.scheme != 'https') return <String>[];
-          final result = await FilePicker.platform.pickFiles(
-            type: FileType.custom,
-            allowedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
-            allowMultiple: true,
-            withData: false,
-          );
-          if (!mounted || result == null || result.files.length > 3) return <String>[];
-          return result.files.where((f) => f.path != null)
-              .map((f) => Uri.file(f.path!).toString()).toList();
-        } catch (_) { return <String>[]; }
-      });
-    }
-    _controller.loadRequest(widget.url);
-  }
-
-  void _onMessage(JavaScriptMessage message) {
-    Map<String, dynamic> json;
+    final client = HttpClient()..connectionTimeout = effectiveTimeout;
     try {
-      json = jsonDecode(message.message) as Map<String, dynamic>;
-    } catch (_) {
-      return;
-    }
-    switch (json['type']) {
-      case 'submitted':
-        final payload = json['payload'];
-        _ticketId = payload is Map ? (payload['ticketId']?.toString() ?? '') : '';
-        widget.onSubmitted?.call(_ticketId!);
-        break;
-      case 'close':
-        if (mounted) Navigator.of(context).pop(_ticketId);
-        break;
-    }
-  }
+      final request = await client.postUrl(endpoint).timeout(effectiveTimeout);
+      request.headers.contentType = ContentType.json;
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.add(utf8.encode(jsonEncode(payload)));
 
-  @override
-  Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bg = isDark ? const Color(0xFF0B0F19) : const Color(0xFFF8FAFC);
-    return PopScope<String>(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) Navigator.of(context).pop(_ticketId);
-      },
-      child: Scaffold(
-        backgroundColor: bg,
-        appBar: AppBar(
-          backgroundColor: bg,
-          surfaceTintColor: Colors.transparent,
-          elevation: 0,
-          centerTitle: true,
-          automaticallyImplyLeading: false,
-          title: Text(widget.title, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-          actions: [
-            IconButton(
-              icon: const Icon(Icons.close),
-              tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
-              onPressed: () => Navigator.of(context).pop(_ticketId),
-            ),
-          ],
-          bottom: _progress < 100
-              ? PreferredSize(
-                  preferredSize: const Size.fromHeight(2),
-                  child: LinearProgressIndicator(value: _progress / 100, minHeight: 2),
-                )
-              : null,
-        ),
-        body: SafeArea(top: false, child: WebViewWidget(controller: _controller)),
-      ),
-    );
+      final response = await request.close().timeout(effectiveTimeout);
+      final responseBody = await response.transform(utf8.decoder).join().timeout(effectiveTimeout);
+
+      Map<String, dynamic>? parsed;
+      try {
+        final decoded = jsonDecode(responseBody);
+        if (decoded is Map<String, dynamic>) {
+          parsed = decoded;
+        }
+      } catch (_) {
+        parsed = null;
+      }
+
+      final isHttpOk = response.statusCode >= 200 && response.statusCode < 300;
+      final isSuccess = parsed?['success'] != false;
+
+      if (isHttpOk && isSuccess) {
+        final data = parsed?['data'];
+        final dataMap = data is Map<String, dynamic> ? data : null;
+        return FeedbackSubmitResult(
+          ok: true,
+          ticketId: dataMap?['ticket_id']?.toString(),
+          issueNumber: dataMap?['issue_number'] is int
+              ? dataMap!['issue_number'] as int
+              : int.tryParse(dataMap?['issue_number']?.toString() ?? ''),
+          issueUrl: dataMap?['issue_url']?.toString(),
+          status: response.statusCode,
+          screenshotRemaining: dataMap?['screenshot_remaining'] as int?,
+        );
+      }
+
+      final errorMsg = parsed?['error']?.toString() ??
+          parsed?['message']?.toString() ??
+          'HTTP ${response.statusCode}';
+      return FeedbackSubmitResult(
+        ok: false,
+        error: errorMsg,
+        status: response.statusCode,
+        code: parsed?['code'] as String?,
+        screenshotRemaining: parsed?['remaining'] as int?,
+      );
+    } on TimeoutException {
+      return const FeedbackSubmitResult(ok: false, error: 'timeout');
+    } on SocketException catch (e) {
+      return FeedbackSubmitResult(ok: false, error: e.message.isNotEmpty ? e.message : 'network_error');
+    } catch (e) {
+      return FeedbackSubmitResult(ok: false, error: e.toString());
+    } finally {
+      client.close(force: true);
+    }
   }
 }

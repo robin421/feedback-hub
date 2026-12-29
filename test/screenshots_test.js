@@ -41,18 +41,21 @@ const submit = async (extra={}, useEnv=env) => worker.fetch(new Request(base+"/a
 }), useEnv);
 try {
   let r = await submit({}, {});
+  assert.equal(r.status,503,"a ticket that cannot be stored must not look successful");
+  assert.equal((await r.json()).code,"TICKET_NOT_DELIVERED");
+  r = await submit({}, {GITHUB_TOKEN:token});
   assert.equal(r.status,200);
   assert.equal((await r.json()).data.attachment_count,0);
   assert.equal(stored.size,0);
-  const old = await worker.fetch(new Request(base+"/?embed=1"), {});
-  assert.match(await old.text(), /SCREENSHOTS_ENABLED = false/);
-  const ready = await worker.fetch(new Request(base+"/"), env);
-  assert.match(await ready.text(), /SCREENSHOTS_ENABLED = true/);
+  const form = await (await worker.fetch(new Request(base+"/?embed=1"), env)).text();
+  assert(!/screenshot/i.test(form),"legacy form stays text-only; apps build their own UI");
   r = await submit({screenshots:[jpeg]}, {});
   assert.equal(r.status,503);
-  for(const screenshots of [[jpeg,jpeg,jpeg,jpeg],["%%%%"],["YWJj"],["A".repeat(1400000)],{}]) {
+  assert.equal((await r.json()).code,"SCREENSHOT_UNAVAILABLE");
+  for(const screenshots of [[jpeg,jpeg,jpeg,jpeg],["%%%%"],[jpeg.slice(0,4)+"%%%%"+jpeg.slice(4)],["YWJj"],["A".repeat(1400000)],{}]) {
     r = await submit({screenshots});
     assert.equal(r.status,400);
+    assert.equal((await r.json()).code,"SCREENSHOT_INVALID");
     assert.equal(stored.size,0);
   }
   r = await submit({screenshots:[jpeg],website_url:"bot"});
@@ -84,7 +87,15 @@ try {
   assert.equal(r.headers.get("cache-control"),"private, no-store");
   assert.match(r.headers.get("content-disposition"),/^attachment/);
   assert.equal(Buffer.from(await r.arrayBuffer()).toString("base64"),jpeg);
-  r=await worker.fetch(new Request(base+"/api/tickets"),env);
+  for (const path of ["/api/tickets","/sheet","/admin"]) {
+    const open=(auth,e=env)=>worker.fetch(new Request(base+path,{headers:auth?{Authorization:auth}:{}}),e);
+    const good="Basic "+btoa("feedback-admin:"+password);
+    assert.equal((await open()).status,401,path);
+    assert.equal((await open("Basic "+btoa("feedback-admin:wrong"))).status,401,path);
+    assert.equal((await open(good,{})).status,401,path+" stays closed without a configured password");
+    assert.equal((await open(good)).status,200,path);
+  }
+  r=await worker.fetch(new Request(base+"/api/tickets",{headers:{Authorization:"Basic "+btoa("feedback-admin:"+password)}}),env);
   const text=await r.text();
   assert(!text.includes(jpeg) && !text.includes(password));
   r=await submit({screenshots:[jpeg,jpeg,jpeg]});
@@ -100,13 +111,15 @@ try {
   r=await submit({screenshots:[jpeg]},{...env,SCREENSHOT_QUOTA:{idFromName:()=>1,get:()=>({fetch:async()=>{throw Error("synthetic unavailable")}})}});
   assert.equal(r.status,503);
   assert.equal(stored.size,before,"quota failure must not write storage");
+  r=await worker.fetch(new Request(base+"/api/submit",{method:"POST",headers:{"CF-Connecting-IP":"192.0.2.99"},
+    body:JSON.stringify({category:"Bug",content:"No short-window limiter",screenshots:[jpeg]})}),{...env,SCREENSHOT_RATE_LIMIT:undefined});
+  assert.equal(r.status,200,"works without the optional limiter");
   const large=await worker.fetch(new Request(base+"/api/submit",{method:"POST", body:"x".repeat(6*1024*1024)}),env);
   assert.equal(large.status,413);
   assert.equal(geminiCalls.length,0);
-  const html=renderHTML({pkg:"test",ver:"1",os:"test",lang:"en",screenshotsEnabled:true});
-  assert.match(html,/id="screenshot-input"/);
+  const html=renderHTML({pkg:"test",ver:"1",os:"test",lang:"en"});
   for(const m of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) if(m[1].trim()) new Function(m[1]);
-  const malicious = renderHTML({pkg:"</script><script>bad()</script>",ver:'"',os:"test",lang:"en",customTitle:"</script><script>bad()</script>",screenshotsEnabled:true});
+  const malicious = renderHTML({pkg:"</script><script>bad()</script>",ver:'"',os:"test",lang:"en",customTitle:"</script><script>bad()</script>"});
   assert(!malicious.includes("<script>bad()</script>"));
   for(const m of malicious.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)) if(m[1].trim()) new Function(m[1]);
   console.log("Screenshot API, private downloads, failure cleanup, body cap, rate limits and inline JS checks passed.");

@@ -18,7 +18,7 @@
 - **Gemini 2.5 Flash 智能分拣**：
   - 自动中文翻译与 15 字核心摘要（直接作为 Issue 标题）；
   - 智能评级严重程度（`high` / `medium` / `low`）；
-  - 恶意谩骂、乱码及广告垃圾信息**静默拦截**，保持代码仓库纯净；
+  - 不过滤任何用户反馈，只拦截填写了隐藏蜜罐字段的机器人；
   - 5 秒超时保护与平滑降级，**绝不丢单**；
 - **GitHub 跨仓库自动分发**：根据传入的 `pkg` 自动创建 Issue 到对应的独立项目仓库；未配置的新项目自动落入 `feedback-inbox` 兜底仓库；
 - **跨平台一行代码接入**：提供 Android、iOS、Flutter、Web/Chrome Extension 开箱即用的客户端工具类。
@@ -41,36 +41,36 @@ flowchart TD
         W2["POST /api/submit"]
         W3["Honeypot & 字段校验"]
         W4["Gemini 2.5 Flash (AI 分拣/翻译)"]
-        W5["垃圾信息静默拦截"]
+        W5["机器人静默拦截"]
         W6["路由映射 (REPO_MAP)"]
         W7["GitHub REST API"]
     end
 
     subgraph GitHubMatrix["GitHub 代码资产矩阵"]
         R1["your-org/nnlink-repo (Issue)"]
-        SQLite Durable Objects (Workers Free)["your-org/lockbox-repo (Issue)"]
+        R2["your-org/lockbox-repo (Issue)"]
         R3["your-org/feedback-inbox (兜底 Issue)"]
         G_PROJ["GitHub Projects (v2) 跨仓库总看板"]
     end
 
-    A1 -->|带参打开| W1
-    A2 -->|带参打开| W1
-    A3 -->|带参打开| W1
-    A4 -->|带参打开| W1
+    A1 -->|POST JSON| W2
+    A2 -->|POST JSON| W2
+    A3 -->|POST JSON| W2
+    A4 -->|POST JSON| W2
 
     W1 -->|表单提交| W2
     W2 --> W3
     W3 --> W4
-    W4 -->|is_spam: true| W5
-    W4 -->|正常工单| W6
+    W3 -->|命中蜜罐| W5
+    W4 --> W6
     W6 --> W7
 
     W7 -->|pkg: com.turboLink.fast| R1
-    W7 -->|pkg: ext.lockbox| SQLite Durable Objects (Workers Free)
+    W7 -->|pkg: ext.lockbox| R2
     W7 -->|未知 pkg 兜底| R3
 
     R1 -.->|label: user-feedback| G_PROJ
-    SQLite Durable Objects (Workers Free) -.->|label: user-feedback| G_PROJ
+    R2 -.->|label: user-feedback| G_PROJ
     R3 -.->|label: user-feedback| G_PROJ
 ```
 
@@ -80,11 +80,12 @@ flowchart TD
 
 ```text
 feedback-hub/
-├── clients/                  # 跨平台客户端接入代码 (Copy-Paste Ready)
-│   ├── FeedbackHub.kt        # Android (Kotlin) 接入类 (App 内全屏 WebView 页面)
-│   ├── FeedbackHub.swift     # iOS (Swift) 接入类 (App 内 WKWebView 页面)
-│   ├── feedback_hub.dart     # Flutter 跨平台接入类 (App 内 WebView 页面)
-│   └── feedback-hub.js       # Web 网站与 Chrome 浏览器扩展接入模块
+├── clients/                  # 跨平台纯接口 SDK (无内置 UI、零第三方依赖、不限长度)
+│   ├── FeedbackHub.kt        # Android (Kotlin) 纯接口 SDK (HttpURLConnection)
+│   ├── FeedbackHub.swift     # iOS / macOS (Swift) 纯接口 SDK (URLSession)
+│   ├── feedback_hub.dart     # Flutter / Dart 纯接口 SDK (dart:io HttpClient)
+│   ├── feedback-hub.js       # Web 与 Chrome 扩展纯接口模块 (fetch)
+│   └── feedback-hub-rn.ts    # React Native & Web 纯 TypeScript 接口模块 (fetch)
 ├── docs/                     # 运维与接入配置指南
 │   ├── DEPLOYMENT_GUIDE.md   # Cloudflare Worker 部署手册
 │   └── GITHUB_SETUP_GUIDE.md # GitHub Fine-grained PAT 最小权限与跨仓库看板配置
@@ -144,74 +145,113 @@ npm run deploy
 
 ---
 
-## 📱 客户端接入代码示例
+## 📱 客户端纯接口 SDK 接入示例
 
-移动端 SDK（Android / iOS / Flutter）均在 **App 内以原生 WebView 页面打开**反馈页，不会跳出 App 到浏览器；页面以 `embed=1` 模式加载，提交成功 / 点「完成」时通过 JS Bridge 回调原生。
+所有客户端 SDK 均采用**纯接口、无内置 UI、零第三方依赖、不限输入长度**设计：
+- 不内置 Dialog / ViewController / Scaffold / WebView 页面，由接入方自由定制符合自身产品风格的原生 UI 与交互；
+- 仅校验分类与内容非空，**不限制输入长度**；
+- 默认自动采集设备系统语言（`zh`, `zh-tw`, `en`, `ja`, `ko`, `es`, `de`, `fr`）与软硬件环境参数，并提供 30 秒超时保护。
 
-所有客户端均**默认自动提取并上传设备当前真实系统语言**（无感支持全球 8 种主流语言自适应）与软硬件环境，并**支持 App 按产品需求自由深度自定义工单内容**（自定义分类列表、自定义主副标题、自定义占位符）：
+各端都支持传 `screenshots`（最多 3 张 JPEG）。选图、压缩和提示文案由 App 自己做，字段、限制与错误代码见 [docs/API.md](docs/API.md)。
 
 ### 1. Android (Kotlin)
-复制 [clients/FeedbackHub.kt](file:///Volumes/T7%20Shield/MyDocument/customer/clients/FeedbackHub.kt) 至工程中（无需额外依赖，确保已声明 `INTERNET` 权限）：
+复制 [clients/FeedbackHub.kt](clients/FeedbackHub.kt) 至工程中（零第三方依赖，仅需声明 `INTERNET` 权限）：
 ```kotlin
-// 极简调用（自动上传设备语言与系统信息）：
-FeedbackHub.open(this)
+// 1. 采集设备信息 & 校验输入（仅校验非空，不限长度）
+val info = FeedbackHub.collectDeviceInfo(context)
+val validation = FeedbackHub.validate(category, content)
+if (!validation.valid) return
 
-// 深度自定义工单内容调用（根据自身 App 特点配置分类与标题）：
-FeedbackHub.open(
+// 2. 异步提交（后台线程请求，主线程回调）
+FeedbackHub.submit(
     context = this,
-    title = "FitFlow 健身反馈中心",
-    desc = "动作库、周期记录与训练数据同步反馈",
-    categories = listOf("数据同步失败", "动作库建议", "界面优化", "其他"),
-    placeholder = "请描述您在做哪个动作或同步哪个设备时遇到的问题...",
-    extraData = mapOf("plan" to "pro", "userId" to "usr_1002"),
-    onSubmitted = { ticketId -> /* 提交成功 */ },
-    onClose = { /* 页面关闭 */ }
-)
+    category = "数据同步失败",
+    content = userContent,
+    email = userEmail,
+    extraData = mapOf("plan" to "pro", "userId" to "usr_1002")
+) { result ->
+    if (result.ok) {
+        // result.ticketId / result.issueNumber / result.issueUrl
+    }
+}
+
+// 或在协程 / 后台线程使用同步阻塞版本：
+// val result = FeedbackHub.submitSync(context = this, category = "Bug", content = userContent)
 ```
 
-### 2. iOS (Swift)
-复制 [clients/FeedbackHub.swift](file:///Volumes/T7%20Shield/MyDocument/customer/clients/FeedbackHub.swift) 至工程中：
+### 2. iOS / macOS (Swift)
+复制 [clients/FeedbackHub.swift](clients/FeedbackHub.swift) 至工程中（零第三方依赖，基于 `URLSession`）：
 ```swift
-// 极简调用（App 内 WKWebView 页面弹出，支持下拉关闭）：
-FeedbackHub.present(from: self)
+// 1. 校验输入（仅校验非空，不限长度）
+let check = FeedbackHub.validate(category: category, content: content)
+guard check.valid else { return }
 
-// 深度自定义工单内容调用：
-FeedbackHub.present(
-    from: self,
-    categories: ["视频黑屏", "滤镜卡顿", "字幕错位", "其他建议"],
-    title: "剪辑大师用户反馈",
-    desc: "遇到转码或播放异常请直接提交，工程师全力排查",
-    placeholder: "请提供您的视频分辨率与复现步骤...",
-    extraData: ["plan": "pro", "userId": "usr_998"],
-    onSubmitted: { ticketId in /* 提交成功 */ },
-    onClose: { /* 页面关闭 */ }
+// 2. async/await 提交（iOS 13+ / macOS 10.15+）
+let result = await FeedbackHub.submit(
+    category: "视频黑屏",
+    content: userContent,
+    email: userEmail,
+    extraData: ["plan": "pro", "userId": "usr_998"]
 )
+if result.ok {
+    print("Ticket: \(result.ticketId ?? "")")
+}
+
+// 也支持回调版本：FeedbackHub.submit(category: ..., content: ...) { result in ... }
 ```
 
-### 3. Flutter (Dart)
-复制 [clients/feedback_hub.dart](file:///Volumes/T7%20Shield/MyDocument/customer/clients/feedback_hub.dart) 至工程中，并在 `pubspec.yaml` 添加 `webview_flutter: ^4.10.0`、`url_launcher: ^6.3.0`：
+### 3. Flutter / Dart
+复制 [clients/feedback_hub.dart](clients/feedback_hub.dart) 至工程中（纯 Dart 标准库实现，零第三方依赖，无需额外 `pubspec.yaml` 配置）：
 ```dart
-// 返回工单号；用户未提交直接关闭则为 null
-final ticketId = await FeedbackHub.open(
-  context,
+// 1. 校验输入（仅校验非空，不限长度）
+final check = FeedbackHub.validate(category: category, content: content);
+if (!check.valid) return;
+
+// 2. 提交工单到 /api/submit
+final result = await FeedbackHub.submit(
   packageName: 'com.yourcompany.app',
-  title: '视频剪辑反馈',
-  categories: ['导出黑屏', '滤镜失效', '功能建议', '其他'],
-  placeholder: '请提供视频分辨率与操作复现步骤...',
+  appVersion: '1.2.0',
+  category: '导出黑屏',
+  content: userContent,
+  email: userEmail,
   extraData: {'plan': 'premium'},
 );
+if (result.ok) {
+  // result.ticketId / result.issueNumber / result.issueUrl
+}
 ```
 
 ### 4. Web / Chrome Extension (JavaScript)
-复制 [clients/feedback-hub.js](file:///Volumes/T7%20Shield/MyDocument/customer/clients/feedback-hub.js) 至扩展工程中：
+复制 [clients/feedback-hub.js](clients/feedback-hub.js) 至工程中：
 ```javascript
-FeedbackHub.open({
-  pkg: "ext.lockbox",
-  title: "LockBox 插件支持中心",
-  categories: ["插件崩溃", "自动填充失效", "功能建议", "其他"],
-  placeholder: "请描述目标网站网址与失效现象...",
-  extra: { autoFillSuccess: false, targetDomain: "example.com" }
-});
+// 纯接口校验与提交（不限长度，30s 超时保护）
+const check = FeedbackHub.validate({ category: "功能建议", content: userContent });
+if (check.valid) {
+  const result = await FeedbackHub.submit({
+    pkg: "ext.lockbox",
+    category: "功能建议",
+    content: userContent,
+    extra: { autoFillSuccess: false, targetDomain: "example.com" }
+  });
+}
+
+```
+
+### 5. React Native & Web (TypeScript)
+复制 [clients/feedback-hub-rn.ts](clients/feedback-hub-rn.ts) 至工程中（纯 TypeScript 接口，零第三方依赖）：
+```typescript
+import { validateFeedbackPayload, submitFeedbackTicket } from './feedback-hub-rn';
+
+const check = validateFeedbackPayload({ category, content });
+if (check.valid) {
+  const result = await submitFeedbackTicket({
+    pkg: 'com.yourcompany.app',
+    ver: '1.0.0',
+    os: 'iOS 18',
+    category,
+    content,
+  });
+}
 ```
 
 ---
@@ -233,12 +273,3 @@ FeedbackHub.open({
 
 ## 📄 开源许可
 MIT License.
-
-## Optional private screenshots
-
-See [screenshot setup and SDK migration](docs/SCREENSHOTS.md). Disabled until secure storage, owner authentication, rate limiting and staging checks are ready. Older embedded SDKs remain text-only.
-
-
-### Deployment security
-
-Before release, complete [sheet configuration migration](docs/SECRET_MIGRATION.md). Screenshots remain opt-in and disabled without the required private free-plan bindings. H5 CSS is compiled locally; regenerate it using `npm run build:css` after UI changes.

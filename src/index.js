@@ -1,7 +1,7 @@
 export { ScreenshotQuota } from "./screenshot-quota.js";
 export { ScreenshotStore } from "./screenshot-store.js";
 import feedbackStyles from "./feedback-styles.js";
-import { attachmentsEnabled, readFeedbackJSON, AttachmentError, validateScreenshots, saveScreenshots, discardScreenshots, serveScreenshot } from "./attachments.js";
+import { readFeedbackJSON, AttachmentError, validateScreenshots, saveScreenshots, discardScreenshots, serveScreenshot, requireAdmin, hasAdminToken } from "./attachments.js";
 
 /**
  * Feedback Hub - Cloudflare Worker
@@ -50,6 +50,10 @@ function getTencentConfig(env) {
   return token && fileId && sheetId ? { token, fileId, sheetId } : null;
 }
 
+function hasSheetChannel(env) {
+  return !!(env?.GOOGLE_SHEET_WEBHOOK_URL || env?.FEISHU_WEBHOOK_URL || getTencentConfig(env));
+}
+
 // 默认仓库映射表
 const DEFAULT_REPO_MAP = {
   "com.turboLink.fast": "your-org/nnlink-repo",
@@ -80,13 +84,14 @@ export default {
     }
 
     if ((request.method === "GET" || request.method === "HEAD") && (url.pathname === "/sheet" || url.pathname === "/admin")) {
-      return handleGetSheet(url, env);
+      return await requireAdmin(request, env) || handleGetSheet(url, env);
     }
 
     if (request.method === "GET" && url.pathname === "/api/tickets") {
-      return new Response(JSON.stringify({ success: true, data: IN_MEMORY_TICKETS }), {
+      const refusal = await hasAdminToken(request, env) ? null : await requireAdmin(request, env);
+      return refusal || new Response(JSON.stringify({ success: true, data: IN_MEMORY_TICKETS }), {
         status: 200,
-        headers: { "Content-Type": "application/json", ...corsHeaders() }
+        headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" }
       });
     }
 
@@ -125,7 +130,7 @@ function handleCORS() {
 }
 
 /**
- * GET / 处理：渲染移动端 + 桌面端自适应 H5 表单页面
+ * GET / 处理：H5 文字表单。仅为已发布的旧版 App 保留，新接入请直接调用 POST /api/submit（docs/API.md）
  */
 function handleGetHome(url, env) {
   const pkg = url.searchParams.get("pkg") || "default";
@@ -149,8 +154,7 @@ function handleGetHome(url, env) {
     customTitle: title,
     customDesc: desc,
     customCategories: categories,
-    customPlaceholder: placeholder,
-    screenshotsEnabled: attachmentsEnabled(env)
+    customPlaceholder: placeholder
   });
 
   return new Response(html, {
@@ -188,7 +192,7 @@ async function handleFeedbackSubmit(request, env) {
     try {
       payload = await readFeedbackJSON(request);
     } catch (e) {
-      return new Response(JSON.stringify({ success: false, error: e.message || "Invalid JSON body" }), {
+      return new Response(JSON.stringify({ success: false, error: e.message || "Invalid JSON body", code: e.code }), {
         status: e.status || 400,
         headers: { "Content-Type": "application/json", ...corsHeaders() }
       });
@@ -291,7 +295,13 @@ async function handleFeedbackSubmit(request, env) {
 
     if (attachmentKeys.length && !issueResult) {
       await discardScreenshots(attachmentKeys, env);
-      throw new AttachmentError("Could not deliver the screenshot ticket. Please retry or remove screenshots.", 503);
+      throw new AttachmentError("Could not deliver the screenshot ticket. Please retry or remove screenshots.", 503, "SCREENSHOT_UNAVAILABLE");
+    }
+    // GitHub is the only durable storage: never report success for a ticket that reached nowhere.
+    if (!issueResult && !hasSheetChannel(env)) {
+      return new Response(JSON.stringify({
+        success: false, code: "TICKET_NOT_DELIVERED", error: "Could not save your feedback. Please try again later."
+      }), { status: 503, headers: { "Content-Type": "application/json", ...corsHeaders() } });
     }
     // Preserve the existing text-only storage and online sheet behavior.
     IN_MEMORY_TICKETS.unshift(ticketRecord);
@@ -715,7 +725,7 @@ function htmlText(value) {
 function scriptJSON(value) {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
 }
-function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "", customDesc = "", customCategories = "", customPlaceholder = "", screenshotsEnabled = false }) {
+function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "", customDesc = "", customCategories = "", customPlaceholder = "" }) {
   const serverCustomConfig = {
     title: customTitle || "",
     desc: customDesc || "",
@@ -912,14 +922,6 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
               </div>
             </div>
 
-            <div id="screenshot-section" class="hidden mb-5">
-              <label for="screenshot-input" id="screenshot-label" class="block text-sm font-semibold mb-1.5"></label>
-              <input type="file" id="screenshot-input" accept="image/jpeg,image/png,image/webp" multiple class="block w-full text-sm file:mr-3 file:rounded-xl file:border-0 file:px-3 file:py-2 file:bg-brand-100 file:text-brand-800 dark:file:bg-slate-700 dark:file:text-slate-100" />
-              <p id="screenshot-hint" class="mt-2 text-xs text-slate-500 dark:text-slate-400"></p>
-              <div id="screenshot-preview" class="grid grid-cols-3 gap-2 mt-2"></div>
-              <p id="screenshot-error" role="status" class="text-xs text-rose-600 mt-1"></p>
-            </div>
-
             <!-- 3. 联系邮箱 (选填，带内联图标) -->
             <div class="mb-6">
               <label for="email" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5" id="label-email">
@@ -1086,7 +1088,6 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
   </main>
 
   <script>
-    const SCREENSHOTS_ENABLED = ${JSON.stringify(screenshotsEnabled)};
     const SERVER_CUSTOM_CONFIG = ${scriptJSON(serverCustomConfig)};
     const APP_CONFIG = {
       "default": {
@@ -1192,8 +1193,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "问题分类",
         categoryHint: "请选择最符合的一项",
         contentLabel: "详细描述",
-        contentPlaceholder: "请详细描述您遇到的问题现象、复现步骤或期望，帮助我们准确定位（10~1000字）...",
-        contentHint: "至少输入 10 个字符",
+        contentPlaceholder: "请详细描述您遇到的问题现象、复现步骤或期望，帮助我们准确定位（支持任意长度）...",
+        contentHint: "请输入反馈内容（不限字数）",
         clearText: "清空",
         emailLabel: "联系邮箱 (选填)",
         emailPlaceholder: "选填：仅在修复重大问题或需要补充信息时通知您",
@@ -1211,7 +1212,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "复制单号",
         summaryCopied: "凭证摘要已复制到剪贴板",
         selectCategoryError: "请选择一个问题分类",
-        contentLengthError: "内容长度需在 10 至 1000 字之间",
+        contentLengthError: "反馈内容不能为空",
         anonymous: "匿名提交",
         ticketIdLabel: "工单编号",
         pkgLabel: "所属应用",
@@ -1226,8 +1227,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "問題分類",
         categoryHint: "請選擇最符合的一項",
         contentLabel: "詳細描述",
-        contentPlaceholder: "請詳細描述您遇到的問題現象、復現步驟或期望，幫助我們準確定位（10~1000字）...",
-        contentHint: "至少輸入 10 個字符",
+        contentPlaceholder: "請詳細描述您遇到的問題現象、復現步驟或期望，幫助我們準確定位（支持任意長度）...",
+        contentHint: "請輸入反饋內容（不限字數）",
         clearText: "清空",
         emailLabel: "聯絡信箱 (選填)",
         emailPlaceholder: "選填：僅在修復重大問題或需要補充資訊時通知您",
@@ -1245,7 +1246,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "複製單號",
         summaryCopied: "憑證摘要已複製到剪貼簿",
         selectCategoryError: "請選擇一個問題分類",
-        contentLengthError: "內容長度需在 10 至 1000 字之間",
+        contentLengthError: "反饋內容不能為空",
         anonymous: "匿名提交",
         ticketIdLabel: "工單編號",
         pkgLabel: "所屬應用",
@@ -1260,8 +1261,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Category",
         categoryHint: "Select the most relevant",
         contentLabel: "Detailed Description",
-        contentPlaceholder: "Please describe what happened, steps to reproduce, or suggestions (10-1000 chars)...",
-        contentHint: "At least 10 characters required",
+        contentPlaceholder: "Please describe what happened, steps to reproduce, or suggestions (any length supported)...",
+        contentHint: "Please enter your feedback (no length limit)",
         clearText: "Clear",
         emailLabel: "Contact Email (Optional)",
         emailPlaceholder: "Optional: Only for critical updates or clarifications",
@@ -1279,7 +1280,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "Copy ID",
         summaryCopied: "Receipt summary copied to clipboard",
         selectCategoryError: "Please choose a category",
-        contentLengthError: "Description must be between 10 and 1000 characters",
+        contentLengthError: "Feedback content cannot be empty",
         anonymous: "Anonymous",
         ticketIdLabel: "Ticket ID",
         pkgLabel: "Product",
@@ -1294,8 +1295,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "カテゴリ",
         categoryHint: "最も当てはまるものを選択",
         contentLabel: "詳細な説明",
-        contentPlaceholder: "発生した現象、再現手順、またはご要望をご記入ください（10〜1000文字）...",
-        contentHint: "10文字以上入力してください",
+        contentPlaceholder: "発生した現象、再現手順、またはご要望をご記入ください（文字数制限なし）...",
+        contentHint: "フィードバック内容をご入力ください（文字数制限なし）",
         clearText: "クリア",
         emailLabel: "連絡先メールアドレス (任意)",
         emailPlaceholder: "任意：重要な修正や確認が必要な場合のみご連絡します",
@@ -1313,7 +1314,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "IDをコピー",
         summaryCopied: "控えの内容をクリップボードにコピーしました",
         selectCategoryError: "カテゴリを選択してください",
-        contentLengthError: "説明は10文字以上1000文字以内で入力してください",
+        contentLengthError: "フィードバック内容を入力してください",
         anonymous: "匿名",
         ticketIdLabel: "チケット番号",
         pkgLabel: "対象製品",
@@ -1328,8 +1329,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "카테고리",
         categoryHint: "가장 적합한 항목 선택",
         contentLabel: "상세 설명",
-        contentPlaceholder: "발생한 문제, 재현 단계 또는 건의사항을 자세히 적어주세요 (10~1000자)...",
-        contentHint: "최소 10자 이상 입력해주세요",
+        contentPlaceholder: "발생한 문제, 재현 단계 또는 건의사항을 자세히 적어주세요 (글자 수 제한 없음)...",
+        contentHint: "피드백 내용을 입력해주세요 (글자 수 제한 없음)",
         clearText: "지우기",
         emailLabel: "연락처 이메일 (선택)",
         emailPlaceholder: "선택사항: 중요한 수정사항이나 확인이 필요한 경우에만 연락드립니다",
@@ -1347,7 +1348,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "ID 복사",
         summaryCopied: "접수 요약이 클립보드에 복사되었습니다",
         selectCategoryError: "카테고리를 선택해주세요",
-        contentLengthError: "내용은 10자 이상 1000자 이하여야 합니다",
+        contentLengthError: "피드백 내용은 비워둘 수 없습니다",
         anonymous: "익명",
         ticketIdLabel: "티켓 번호",
         pkgLabel: "대상 제품",
@@ -1362,8 +1363,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Categoría",
         categoryHint: "Seleccione la más adecuada",
         contentLabel: "Descripción detallada",
-        contentPlaceholder: "Describa el problema, pasos para reproducirlo o sugerencias (10-1000 caracteres)...",
-        contentHint: "Se requieren al menos 10 caracteres",
+        contentPlaceholder: "Describa el problema, pasos para reproducirlo o sugerencias (sin límite de longitud)...",
+        contentHint: "Por favor, ingrese sus comentarios (sin límite de longitud)",
         clearText: "Borrar",
         emailLabel: "Correo de contacto (Opcional)",
         emailPlaceholder: "Opcional: solo para actualizaciones críticas o aclaraciones",
@@ -1381,7 +1382,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "Copiar ID",
         summaryCopied: "Resumen del comprobante copiado al portapapeles",
         selectCategoryError: "Seleccione una categoría",
-        contentLengthError: "La descripción debe tener entre 10 y 1000 caracteres",
+        contentLengthError: "El contenido no puede estar vacío",
         anonymous: "Anónimo",
         ticketIdLabel: "ID del ticket",
         pkgLabel: "Producto",
@@ -1396,8 +1397,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Kategorie",
         categoryHint: "Wählen Sie die passendste",
         contentLabel: "Detaillierte Beschreibung",
-        contentPlaceholder: "Beschreiben Sie das Problem, Reproduktionsschritte oder Vorschläge (10-1000 Zeichen)...",
-        contentHint: "Mindestens 10 Zeichen erforderlich",
+        contentPlaceholder: "Beschreiben Sie das Problem, Reproduktionsschritte oder Vorschläge (ohne Längenbegrenzung)...",
+        contentHint: "Bitte geben Sie Ihr Feedback ein (keine Längenbegrenzung)",
         clearText: "Löschen",
         emailLabel: "Kontakt-E-Mail (Optional)",
         emailPlaceholder: "Optional: Nur für wichtige Updates oder Rückfragen",
@@ -1415,7 +1416,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "ID kopieren",
         summaryCopied: "Belegzusammenfassung in die Zwischenablage kopiert",
         selectCategoryError: "Bitte wählen Sie eine Kategorie",
-        contentLengthError: "Die Beschreibung muss zwischen 10 und 1000 Zeichen lang sein",
+        contentLengthError: "Die Beschreibung darf nicht leer sein",
         anonymous: "Anonym",
         ticketIdLabel: "Ticket-ID",
         pkgLabel: "Produkt",
@@ -1430,8 +1431,8 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         categoryLabel: "Catégorie",
         categoryHint: "Sélectionnez la plus pertinente",
         contentLabel: "Description détaillée",
-        contentPlaceholder: "Veuillez décrire le problème, les étapes de reproduction ou vos suggestions (10-1000 caractères)...",
-        contentHint: "Au moins 10 caractères requis",
+        contentPlaceholder: "Veuillez décrire le problème, les étapes de reproduction ou vos suggestions (sans limite de longueur)...",
+        contentHint: "Veuillez saisir votre retour (aucune limite de longueur)",
         clearText: "Effacer",
         emailLabel: "E-mail de contact (Optionnel)",
         emailPlaceholder: "Optionnel : uniquement pour les mises à jour critiques",
@@ -1449,7 +1450,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         copyId: "Copier l'ID",
         summaryCopied: "Résumé du reçu copié dans le presse-papiers",
         selectCategoryError: "Veuillez choisir une catégorie",
-        contentLengthError: "La description doit contenir entre 10 et 1000 caractères",
+        contentLengthError: "La description ne peut pas être vide",
         anonymous: "Anonyme",
         ticketIdLabel: "N° de ticket",
         pkgLabel: "Produit",
@@ -1546,7 +1547,6 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       initUI();
       checkRateLimit();
       initKeyboardShortcuts();
-      setupScreenshotInput();
     });
 
     function switchLanguage(targetLang) {
@@ -1555,7 +1555,6 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       const selector = document.getElementById("lang-selector");
       if (selector) selector.value = clientLang;
       initUI();
-      renderScreenshotTexts();
       if (lastTicketPayload) {
         renderSuccessTicket(lastTicketPayload);
       }
@@ -1758,107 +1757,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       }, 1000);
     }
 
-    // Keep attachment handling entirely local until the user submits.
-    const screenshotCopy = {
-      en: ["Screenshots (optional)", "Up to 3 images; compressed to 512 KB or less before upload. Remove private information first. Stored privately for up to 30 days.", "Remove", "Could not prepare the image. Use JPG, PNG or WebP (max 12 MB before compression).", "At most 3 screenshots.", "Preparing screenshots…"],
-      zh: ["截图（选填）", "最多3张，每张自动压缩至512 KB以内。请先遮挡隐私信息，私密保存最长30天。", "删除", "无法处理图片，请选 JPG、PNG 或 WebP（压缩前不超过12 MB）。", "最多3张截图。", "正在处理截图…"],
-      "zh-tw": ["截圖（選填）", "最多3張，每張自動壓縮至512 KB以內。請遮擋隱私資訊，私密保存最長30天。", "刪除", "無法處理圖片，請選 JPG、PNG 或 WebP（壓縮前不超過12 MB）。", "最多3張截圖。", "正在處理截圖…"],
-      ja: ["スクリーンショット（任意）", "最大3枚。送信前に圧縮します。個人情報を隠してください。非公開で最長30日保存。", "削除", "JPG、PNG、WebP（圧縮前12 MB以下）を選択してください。", "最大3枚です。", "画像処理中…"],
-      ko: ["스크린샷(선택)", "최대 3장, 업로드 전에 압축합니다. 개인정보를 가려주세요. 최대 30일 비공개 보관.", "삭제", "JPG, PNG, WebP(압축 전 12MB 이하)를 선택해 주세요.", "최대 3장입니다.", "이미지 처리 중…"],
-      es: ["Capturas (opcional)", "Hasta 3 imágenes, comprimidas antes de enviar. Oculta los datos privados. Conservación privada de hasta 30 días.", "Eliminar", "Usa JPG, PNG o WebP (máx. 12 MB antes de comprimir).", "Máximo 3 capturas.", "Preparando capturas…"],
-      de: ["Screenshots (optional)", "Bis zu 3 Bilder; vor dem Upload komprimiert. Private Daten verdecken. Privat bis zu 30 Tage gespeichert.", "Entfernen", "JPG, PNG oder WebP (max. 12 MB vor Komprimierung) auswählen.", "Maximal 3 Screenshots.", "Bilder werden vorbereitet…"],
-      fr: ["Captures d’écran (facultatif)", "3 images max., compressées avant l’envoi. Masquez les données privées. Stockage privé pendant 30 jours maximum.", "Supprimer", "Choisissez JPG, PNG ou WebP (12 Mo max. avant compression).", "3 captures maximum.", "Préparation des images…"]
-    };
-    const quotaNotice = {
-      en:"Daily image limit: 6 per network (resets at 00:00 UTC). Text feedback is always available.",
-      zh:"同一网络每天最多6张（UTC 0点重置），超限仍可提交文字。",
-      "zh-tw":"同一網路每天最多6張（UTC 0點重置），超限仍可提交文字。",
-      ja:"同一ネットワークで1日6枚まで（UTC 0時リセット）。テキスト送信は可能です。",
-      ko:"같은 네트워크에서 하루 6장 (UTC 0시 초기화). 텍스트 피드백은 계속 가능합니다.",
-      es:"6 imágenes al día por red (reinicio a las 00:00 UTC). Puedes enviar texto.",
-      de:"6 Bilder pro Tag und Netzwerk (Reset 00:00 UTC). Textfeedback bleibt möglich.",
-      fr:"6 images par jour et réseau (réinitialisation à 00 h UTC). Le texte reste disponible."
-    };
-    let screenshotLimit = 3;
-    let screenshots = [];
-    let processingScreenshots = false;
-    let sendingFeedback = false;
-    function screenshotStrings() { return screenshotCopy[clientLang] || screenshotCopy.en; }
-    function renderScreenshotTexts() {
-      const t = screenshotStrings();
-      document.getElementById("screenshot-label").textContent = t[0];
-      document.getElementById("screenshot-hint").textContent = t[1] + " " + (quotaNotice[clientLang] || quotaNotice.en);
-      renderScreenshotPreviews();
-    }
-    function renderScreenshotPreviews() {
-      const holder = document.getElementById("screenshot-preview");
-      holder.replaceChildren();
-      screenshots.forEach((data, i) => {
-        const card = document.createElement("div");
-        const img = document.createElement("img");
-        img.src = "data:image/jpeg;base64," + data;
-        img.alt = screenshotStrings()[0] + " " + (i + 1);
-        img.className = "w-full h-20 object-contain rounded-lg border border-slate-200 dark:border-slate-700";
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = screenshotStrings()[2];
-        button.className = "block w-full text-xs py-2 text-rose-600 dark:text-rose-400";
-        button.onclick = () => { if (!sendingFeedback && !processingScreenshots) { screenshots.splice(i, 1); renderScreenshotPreviews(); } };
-        card.append(img, button);
-        holder.append(card);
-      });
-    }
-    async function compressScreenshot(file) {
-      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 12 * 1024 * 1024) throw new Error();
-      const url = URL.createObjectURL(file);
-      try {
-        const image = await new Promise((resolve, reject) => {
-          const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = url;
-        });
-        if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > 40000000) throw new Error();
-        const canvas = document.createElement("canvas");
-        let scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
-        for (let attempt = 0; attempt < 5; attempt++) {
-          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-          const ctx = canvas.getContext("2d");
-          ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-          const data = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
-          if (data && data.length <= 699048) return data;
-          scale *= 0.75;
-        }
-        throw new Error();
-      } finally { URL.revokeObjectURL(url); }
-    }
-    function setupScreenshotInput() {
-      const input = document.getElementById("screenshot-input");
-      // Older Android/Flutter WebViews have no file-picker callback. Don't show a dead control.
-      if (!SCREENSHOTS_ENABLED || (isEmbedded && queryParams.get("attachments") !== "1")) return;
-      document.getElementById("screenshot-section").classList.remove("hidden");
-      renderScreenshotTexts();
-      input.addEventListener("change", async () => {
-        if (processingScreenshots || sendingFeedback) return;
-        const files = Array.from(input.files || []);
-        input.value = "";
-        const error = document.getElementById("screenshot-error");
-        if (files.length + screenshots.length > screenshotLimit) { error.textContent = screenshotLimit === 3 ? screenshotStrings()[4] : (quotaNotice[clientLang] || quotaNotice.en) + " (" + screenshotLimit + ")"; return; }
-        processingScreenshots = true; input.disabled = true; error.textContent = screenshotStrings()[5];
-        try {
-          const prepared = [];
-          for (const file of files) prepared.push(await compressScreenshot(file));
-          screenshots.push(...prepared);
-          error.textContent = "";
-        } catch { error.textContent = screenshotStrings()[3]; }
-        finally { processingScreenshots = false; input.disabled = screenshotLimit === 0; renderScreenshotPreviews(); }
-      });
-    }
     async function submitFeedback() {
-      if (processingScreenshots || sendingFeedback) return;
-      if (screenshots.length > screenshotLimit) {
-        document.getElementById("screenshot-error").textContent = (quotaNotice[clientLang] || quotaNotice.en) + " (" + screenshotLimit + ")";
-        return;
-      }
       const t = getI18n(clientLang);
       const content = document.getElementById("content").value.trim();
       const email = document.getElementById("email").value.trim();
@@ -1884,8 +1783,6 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
       const btn = document.getElementById("btn-submit");
       const spinner = document.getElementById("submit-spinner");
       const btnText = document.getElementById("submit-text");
-      sendingFeedback = true;
-      document.getElementById("screenshot-input").disabled = true;
       btn.disabled = true;
       spinner.classList.remove("hidden");
       btnText.textContent = t.submittingText;
@@ -1899,8 +1796,7 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         os: clientOs,
         lang: clientLang,
         extra: clientExtra,
-        website_url: honeypot,
-        ...(screenshots.length ? { screenshots: screenshots.slice() } : {})
+        website_url: honeypot
       };
 
       try {
@@ -1921,19 +1817,9 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
             content: content,
             time: result.data?.time || new Date().toLocaleString()
           });
-          screenshots = [];
-          if (Number.isInteger(result.data?.screenshot_remaining)) {
-            screenshotLimit = Math.min(3, result.data.screenshot_remaining);
-            document.getElementById("screenshot-input").disabled = screenshotLimit === 0;
-          }
-          renderScreenshotPreviews();
           startCooldown(60);
         } else {
-          if (result.code === "SCREENSHOT_DAILY_LIMIT" && Number.isInteger(result.remaining)) {
-            screenshotLimit = Math.max(0, Math.min(3, result.remaining));
-            document.getElementById("screenshot-input").disabled = screenshotLimit === 0;
-            document.getElementById("screenshot-error").textContent = (quotaNotice[clientLang] || quotaNotice.en) + " (" + screenshotLimit + ")";
-          } else alert(result.error || "Submission failed. Please try again.");
+          alert(result.error || "Submission failed. Please try again.");
           btn.disabled = false;
           btnText.textContent = t.submitText;
         }
@@ -1944,8 +1830,6 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
         btnText.textContent = t.submitText;
       } finally {
         spinner.classList.add("hidden");
-        sendingFeedback = false;
-        document.getElementById("screenshot-input").disabled = false;
       }
     }
 
@@ -2024,12 +1908,9 @@ function renderHTML({ pkg, ver, os, lang, extra, sheetViewUrl, customTitle = "",
     }
 
     function resetForm() {
-      screenshots = [];
-      document.getElementById("screenshot-error").textContent = "";
-      renderScreenshotPreviews();
       document.getElementById("content").value = "";
       document.getElementById("email").value = "";
-      document.getElementById("char-count").textContent = "0 / 1000";
+      document.getElementById("char-count").textContent = "0";
       document.getElementById("char-progress").style.width = "0%";
       document.getElementById("btn-clear-content").classList.add("hidden");
       document.getElementById("form-card").classList.remove("hidden");

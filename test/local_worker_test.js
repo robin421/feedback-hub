@@ -11,7 +11,7 @@ agent.get("https://api.github.com").intercept({
 const password="local-only-viewer-password-32-characters";
 const mf=new Miniflare({
   modules:true,modulesRules:[{type:"ESModule",include:["**/*.js","**/*.mjs"]}],scriptPath:"test/local_worker_fixture.mjs",modulesRoot:process.cwd(),
-  compatibilityDate:"2025-07-18",fetchMock:agent,
+  compatibilityDate:"2024-04-01",compatibilityFlags:["nodejs_compat"],fetchMock:agent,
   bindings:{ENABLE_SCREENSHOTS:"true",GITHUB_TOKEN:"synthetic-local-token",
     GITHUB_DEFAULT_REPO:"test-owner/test-inbox",SCREENSHOT_VIEW_PASSWORD:password,
     SCREENSHOT_QUOTA_SECRET:"local-only-quota-secret-32-characters"},

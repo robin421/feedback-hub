@@ -27,7 +27,7 @@ No binding or deployment changes have been made by this branch.
    - `FEISHU_WEBHOOK_URL` (only if already used)
    - Preserve existing `GEMINI_API_KEY`, `GITHUB_TOKEN`, repo routing and existing
      unrelated bindings. Use test-only destinations and authentication in preview.
-4. Run `npm test`, `npm run test:screenshots` and the browser test. Old text-only
+4. Run `npm test`, `npm run test:screenshots`. Old text-only
    submissions must continue when screenshots are disabled. Confirm preview tickets
    reach a test GitHub issue and the expected test sheets. Never write test rows into
    live customer data without authorization.
